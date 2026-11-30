@@ -11,11 +11,12 @@ const roomId = "10000000-0000-4000-8000-000000000003";
 const requestId = "10000000-0000-4000-8000-000000000004";
 const jwt = `header.${Buffer.from(JSON.stringify({ session_id: sessionId })).toString("base64url")}.signature`;
 const context = () => ({
-  room: { id: roomId, title: "Fixture room", state: "active", host_seen_at: new Date().toISOString(), round_number: 1, round_open: true, is_demo: false, revision: 3, messages_epoch: 0 },
+  room: { id: roomId, title: "Fixture room", state: "active", round_number: 1, round_open: true, is_demo: false, revision: 3, messages_epoch: 0 },
   isHost: false,
   me: { id: "member", state: "approved", muted: false, can_ask_ai: false },
   aiEnabled: true,
   aiKey: "fixture-provider-key",
+  hostPresent: true as boolean | undefined,
 });
 const source = readFile("supabase/functions/story-api/index.ts", "utf8").then((code) =>
   stripTypeScriptTypes(code.replace(/^import .+ from ".+";\r?\n/gm, "")),
@@ -128,7 +129,7 @@ test("invalid JWT and revoked session stop before moderation and mutation", asyn
 test("preflight preserves room, member, AI permission, and edit-round gates", async () => {
   const cases = [
     { change: (c: ReturnType<typeof context>) => { c.room.state = "paused"; }, payload: {} },
-    { change: (c: ReturnType<typeof context>) => { c.room.host_seen_at = new Date(0).toISOString(); }, payload: {} },
+    { change: (c: ReturnType<typeof context>) => { c.hostPresent = false; }, payload: {} },
     { change: (c: ReturnType<typeof context>) => { c.me.muted = true; }, payload: {} },
     { change: (c: ReturnType<typeof context>) => { c.me.state = "waiting"; }, payload: {} },
     { change: () => {}, payload: { action: "ask_ai" } },
@@ -141,6 +142,15 @@ test("preflight preserves room, member, AI permission, and edit-round gates", as
     assert.equal((await invoke(scenario.payload)).status, 400);
     assert.deepEqual(calls.map((call) => call.name), ["auth", "story_message_context"]);
   }
+});
+
+test("a context without host presence leaves the heartbeat check to story_mutate", async () => {
+  // A database before the presence migration returns no hostPresent field.
+  const c = context();
+  c.hostPresent = undefined;
+  const { calls, invoke } = await handler({ context: c });
+  assert.equal((await invoke()).status, 200);
+  assert.equal(calls.at(-1)?.name, "story_mutate");
 });
 
 test("local and provider-flagged speech remain held, and final DB checks can reject a send", async () => {

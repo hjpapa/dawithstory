@@ -32,7 +32,7 @@ begin
  update public.rooms set is_demo=true where id=rid;
  for i in 1..101 loop perform public.story_mutate(host,false,'ask_ai',jsonb_build_object('room_id',rid,'content','가상 요청 '||i,'client_id',gen_random_uuid()));end loop;
  if (select count(*) from public.ai_jobs where room_id=rid)<>101 then raise exception 'FAIL AI request quota';end if;
- update public.rooms set host_seen_at=now()-interval '61 seconds' where id=rid;perform public.story_tick();
+ update private.room_presence set host_seen_at=now()-interval '61 seconds' where room_id=rid;perform public.story_tick();
  if (select state from public.rooms where id=rid)<>'paused' then raise exception 'FAIL heartbeat pause';end if;
  denied:=false;begin perform public.story_mutate(uid,false,'message',jsonb_build_object('room_id',rid,'content','중단 중','client_id',gen_random_uuid()));exception when others then denied:=true;end;if not denied then raise exception 'FAIL paused room write';end if;
  update public.rooms set state='ended',ended_at=now()-interval '91 days' where id=rid;perform public.story_maintenance();

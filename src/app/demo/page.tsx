@@ -14,7 +14,6 @@ const demo: Snapshot = {
     ai_mode: "balanced",
     created_at: now,
     ended_at: null,
-    host_seen_at: now,
     ai_error: null,
     revision: 0,
     is_demo: true,

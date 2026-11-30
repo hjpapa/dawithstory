@@ -19,6 +19,7 @@ type Context = {
   me: Record<string, unknown> | null;
   aiEnabled: boolean;
   aiKey: string | null;
+  hostPresent: boolean;
 };
 
 async function fixture(db: PGlite) {
@@ -223,9 +224,14 @@ export async function testMessageContext(db: PGlite) {
     assert.equal(context.me?.id,f.member);
     assert.equal(context.aiEnabled,false);
     assert.equal(context.aiKey,null);
+    assert.equal(context.hostPresent,true);
     const teacher = (await query(f.host,f.hostSession)).rows[0].value!;
     assert.equal(teacher.isHost,true);
     assert.equal(teacher.me,null);
+    await db.exec("reset role");
+    await db.query("update private.room_presence set host_seen_at=now()-interval '61 seconds' where room_id=$1", [f.room]);
+    await db.exec("set local role service_role");
+    assert.equal((await query()).rows[0].value?.hostPresent,false);
     for (const [actor,session] of [[null,f.studentSession], [f.student,null], [f.host,f.studentSession], [f.student,crypto.randomUUID()]]) {
       // Invalid sessions return before even checking whether this room exists.
       assert.equal((await query(actor,session,crypto.randomUUID())).rows[0].value,null);

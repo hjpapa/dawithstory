@@ -24,7 +24,7 @@ begin
  perform public.story_mutate(h,false,'review_retry',jsonb_build_object('room_id',r));
  if (select count(*) from public.ai_jobs where room_id=r and kind='final')<>1 then raise exception 'duplicate final job'; end if;
  update public.ai_jobs set created_at='1800-01-01' where room_id=r;
- update public.rooms set host_seen_at='1800-01-01' where id=r;
+ update private.room_presence set host_seen_at='1800-01-01' where room_id=r;
  j:=public.story_claim_job();
  if (j->>'room_id')::uuid<>r or j->>'kind'<>'final' then raise exception 'final job not claimed after end'; end if;
  if not public.story_finish_job((j->>'id')::uuid,result,1,1,(j->>'attempts')::integer) then raise exception 'final completion failed'; end if;

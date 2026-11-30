@@ -60,6 +60,7 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
         "review.sql",
         "edit-opinions.sql",
         "opinion-broadcast.sql",
+        "presence.sql",
       ]) {
         const sql = (await readFile(`tests/${file}`, "utf8")).replace(
           /^begin;|^rollback;/gm,

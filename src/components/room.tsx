@@ -78,6 +78,7 @@ function revisionOnlyActivity(left: Room, right: Room) {
   const before = right as unknown as Record<string, unknown>;
   const after = left as unknown as Record<string, unknown>;
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].every((key) =>
+    // Rows from a database without the host presence migration still carry host_seen_at.
     key === "revision" || key === "host_seen_at" ||
     JSON.stringify(before[key]) === JSON.stringify(after[key]),
   );
@@ -573,7 +574,8 @@ export function RoomView({
                 else setLiveOpinions((opinions) => opinions.length ? [] : opinions);
               }
             }
-            // A heartbeat updates host_seen_at without changing the displayed room.
+            // Skip writes that leave the room version unchanged, such as an earlier
+            // UPDATE in the same transaction or a heartbeat from before the presence table.
             if (eventType === "UPDATE" && current?.id === roomId && sameRoomVersion(changedRoom, current))
               return;
             const background = eventType === "UPDATE" && current && revisionOnlyActivity(changedRoom, current);

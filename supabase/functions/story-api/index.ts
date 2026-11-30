@@ -550,10 +550,9 @@ Deno.serve(async (req) => {
       )
         throw new Error("수정할 의견을 다시 확인해 주세요.");
       const access = roomContext || await measure("access", () => getRoomAccess(p.room_id, user?.id || null, admin));
-      if (
-        access.room.state !== "active" ||
-        new Date(access.room.host_seen_at).getTime() < Date.now() - 60000
-      )
+      // hostPresent comes from story_message_context. Without it, story_mutate
+      // still rejects a room whose host stopped sending heartbeats.
+      if (access.room.state !== "active" || access.hostPresent === false)
         throw new Error("현재 대화를 보낼 수 없는 상태예요.");
       if (
         !access.isHost &&

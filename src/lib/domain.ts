@@ -28,7 +28,6 @@ export type Room = {
   ai_mode: string;
   created_at: string;
   ended_at: string | null;
-  host_seen_at: string;
   ai_error: string | null;
   revision: number;
   is_demo: boolean;
