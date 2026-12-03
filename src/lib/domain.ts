@@ -36,6 +36,8 @@ export type Room = {
   round_prompt: string;
   speaker_ids?: string[] | null;
   messages_epoch?: number;
+  // Absent before the peer broadcast migration.
+  peer_epoch?: number;
 };
 export type Member = {
   id: string;

@@ -44,6 +44,7 @@ import { DiscussionReview } from "./discussion-review";
 import { RoundOpinions } from "./round-opinions";
 import { speakerMessages, type Speaker } from "@/lib/plaza";
 import { aiRequestAllowed, clearSentDraft } from "@/lib/composer";
+import { broadcastsCover, peerChannelTopic, readPeerOpinion } from "@/lib/peer-broadcast";
 import { AVATAR_CATALOG } from "../../supabase/functions/story-api/avatars";
 
 type RoomVersion = Pick<Room, "revision" | "state" | "messages_epoch" | "ai_error">;
@@ -160,6 +161,8 @@ export function RoomView({
   const scheduleOwnRefresh = useRef<(() => void) | null>(null);
   const refreshFailures = useRef(0);
   const retryRefresh = useRef<((failures: number) => void) | null>(null);
+  // Revisions whose opinions arrived on the peer channel while it was open.
+  const peerBroadcasts = useRef<{ ready: boolean; revisions: Set<number> } | null>(null);
   const previewAfterOwnSave = useRef<(() => void) | null>(null);
   const [error, setError] = useState("");
   const [sendError, setSendError] = useState("");
@@ -468,8 +471,10 @@ export function RoomView({
       if (disposed || !pending || !canPoll() || accessInvalidated ||
           previewTimer !== undefined || previewRead) return;
       // A classroom burst can emit one revision per sender. Allow two
-      // incremental reads per four seconds and coalesce the rest.
-      const earliest = Math.max(lastPreviewStart + 550, previousPreviewStart + 4000, previewRetryAfter);
+      // incremental reads per four seconds and coalesce the rest. With the peer
+      // channel open, first give its broadcast time to arrive.
+      const earliest = Math.max(lastPreviewStart + 550, previousPreviewStart + 4000, previewRetryAfter,
+        peerBroadcasts.current?.ready ? Date.now() + 600 : 0);
       previewTimer = setTimeout(() => {
         previewTimer = undefined;
         void readParticipantPreview();
@@ -486,6 +491,13 @@ export function RoomView({
         return;
       }
       const targetRevision = wantedRevision;
+      const broadcasts = peerBroadcasts.current;
+      // The peer channel already delivered every opinion behind these revisions.
+      if (broadcasts?.ready && broadcastsCover(broadcasts.revisions, base.room.revision,
+          Math.max(targetRevision, observed?.revision ?? -1))) {
+        readRevision = Math.max(readRevision, targetRevision);
+        return;
+      }
       if (!afterOwnSave && targetRevision <= base.room.revision) {
         readRevision = base.room.revision;
         return;
@@ -696,6 +708,54 @@ export function RoomView({
       if (channel) void client.removeChannel(channel);
     };
   }, [refresh, roomId, demo, adminView, realtimeRole, invalidateOwnAcknowledgement]);
+  // Students take classmates' visible opinions from a private channel instead
+  // of each reading them after every revision change.
+  const peerTopic = !demo && !adminView && snapshot?.room.id === roomId && canPreviewPeerOpinions(snapshot)
+    ? peerChannelTopic(snapshot.room) : null;
+  useEffect(() => {
+    if (!peerTopic) return;
+    const client = supabase();
+    let disposed = false;
+    let channel: RealtimeChannel | undefined;
+    const broadcasts = { ready: false, revisions: new Set<number>() };
+    peerBroadcasts.current = broadcasts;
+    const subscribe = async () => {
+      const { data: { session } } = await client.auth.getSession();
+      if (!session || disposed) return;
+      await client.realtime.setAuth(session.access_token);
+      if (disposed) return;
+      channel = client.channel(peerTopic, { config: { private: true } })
+        .on("broadcast", { event: "opinion" }, ({ payload }: { payload: unknown }) => {
+          const current = snapshotRef.current;
+          const event = readPeerOpinion(payload, roomId);
+          const observed = realtimeRoom.current;
+          if (disposed || !event || !canPreviewPeerOpinions(current) ||
+              !sameRealtimeScope(event, current.room) || (observed && !sameRealtimeScope(event, observed)))
+            return;
+          for (const revision of broadcasts.revisions)
+            if (revision <= current.room.revision) broadcasts.revisions.delete(revision);
+          if (event.revision > current.room.revision) broadcasts.revisions.add(event.revision);
+          const { message } = event;
+          if (message.member_id === current.me.id ||
+              current.messages.some((known) => known.id === message.id)) return;
+          setLiveOpinions((opinions) => opinions.some((known) => known.id === message.id)
+            ? opinions : [...opinions, message]);
+        })
+        .subscribe((status: string) => {
+          if (disposed) return;
+          broadcasts.ready = status === "SUBSCRIBED";
+          // Opinions sent while the channel was down never arrive, so their
+          // revisions still need a read.
+          if (!broadcasts.ready) broadcasts.revisions.clear();
+        });
+    };
+    void subscribe().catch(() => {});
+    return () => {
+      disposed = true;
+      if (peerBroadcasts.current === broadcasts) peerBroadcasts.current = null;
+      if (channel) void client.removeChannel(channel);
+    };
+  }, [peerTopic, roomId]);
   const streamOpinions = !demo && !adminView && snapshot?.isHost === true &&
     snapshot.canHeartbeat === true && snapshot.room.state === "active";
   useEffect(() => {

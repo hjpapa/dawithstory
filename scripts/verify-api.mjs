@@ -463,6 +463,60 @@ if (mode === "setup") {
         });
       await new Promise((r) => setTimeout(r, 10000));
     }
+  } else if (mode === "peers") {
+    // Run after flow. A visible opinion must reach approved students with its
+    // content on the private peer channel, which a session outside the room
+    // cannot join.
+    const roomPayload = { room_id: state.room.id };
+    await good("room_state", { ...roomPayload, state: "active" });
+    const before = await good("snapshot", roomPayload, guest.token);
+    assert.ok(Number.isSafeInteger(before.room.peer_epoch), "apply the peer broadcast migration first");
+    const topic = `story-room:${state.room.id}:peers:${before.room.peer_epoch}`;
+    async function listen(session) {
+      const client = createClient(root, key, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      await client.realtime.setAuth(session.token);
+      const received = [];
+      const channel = client
+        .channel(topic, { config: { private: true } })
+        .on("broadcast", { event: "opinion" }, ({ payload }) => received.push(payload));
+      const status = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve("TIMED_OUT"), 15000);
+        channel.subscribe((value) => {
+          if (!["SUBSCRIBED", "CHANNEL_ERROR", "TIMED_OUT"].includes(value)) return;
+          clearTimeout(timer);
+          resolve(value);
+        });
+      });
+      return { client, received, status };
+    }
+    const student = await listen(guest);
+    const outsider = await listen(other);
+    try {
+      assert.equal(student.status, "SUBSCRIBED", "approved student joins the peer channel");
+      assert.notEqual(outsider.status, "SUBSCRIBED", "session outside the room is refused");
+      const round = before.room.round_number + 1;
+      await good("next_round", { ...roomPayload, expected_round: before.room.round_number });
+      const content = "학생 채널 전달 검증 " + crypto.randomUUID();
+      const saved = await good(
+        "message",
+        { ...roomPayload, content, expected_round: round, client_id: crypto.randomUUID() },
+        guest.token,
+      );
+      let delivered;
+      for (let i = 0; i < 30 && !delivered; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        delivered = student.received.find((payload) => payload.message?.id === saved.id);
+      }
+      assert.equal(delivered?.message.content, content, "visible opinion arrives with its content");
+      assert.equal(delivered.message.user_id, undefined, "peer channel carries no account identifier");
+      assert.equal(outsider.received.length, 0);
+      console.log("PASS approved student receives visible opinions on the private peer channel; outside session refused");
+    } finally {
+      await student.client.removeAllChannels();
+      await outsider.client.removeAllChannels();
+    }
   } else if (mode === "cleanup") {
     if (state.room) await good("delete_room", { room_id: state.room.id });
     console.log("Removed test room and dependent records.");

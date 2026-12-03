@@ -61,6 +61,7 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
         "edit-opinions.sql",
         "opinion-broadcast.sql",
         "presence.sql",
+        "peer-broadcast.sql",
       ]) {
         const sql = (await readFile(`tests/${file}`, "utf8")).replace(
           /^begin;|^rollback;/gm,
@@ -117,6 +118,62 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
         await db.query("delete from auth.sessions where id=$1", [hostSession]);
         await db.exec("set local role authenticated");
         assert.equal((await db.query("select * from realtime.messages")).rows.length, 0);
+      } finally {
+        await db.exec("reset role; rollback");
+      }
+    });
+
+    await t.test("peer opinion channels admit only members approved now, never client sends", async () => {
+      await db.exec("begin");
+      try {
+        const host = crypto.randomUUID(), student = crypto.randomUUID(), classmate = crypto.randomUUID();
+        const waiting = crypto.randomUUID(), outsider = crypto.randomUUID();
+        const sessions = Object.fromEntries([host, student, classmate, waiting, outsider].map((user) => [user, crypto.randomUUID()]));
+        const room = crypto.randomUUID();
+        for (const user of Object.keys(sessions)) {
+          await db.query("insert into auth.users(id) values($1)", [user]);
+          await db.query("insert into auth.sessions(id,user_id) values($1,$2)", [sessions[user], user]);
+        }
+        await db.query("insert into public.profiles(id,email,status) values($1,'peer-owner@example.invalid','approved')", [host]);
+        await db.query("insert into public.rooms(id,owner_id,title,topic,kind,state) values($1,$2,'test','test','discussion','active')", [room, host]);
+        const studentMember = (await db.query<{ id: string }>(
+          "insert into public.members(room_id,user_id,nickname,state) values($1,$2,'student','approved') returning id", [room, student])).rows[0].id;
+        await db.query("insert into public.members(room_id,user_id,nickname,state) values($1,$2,'classmate','approved'),($1,$3,'waiting','waiting')", [room, classmate, waiting]);
+        const topic = (epoch: number) => `story-room:${room}:peers:${epoch}`;
+        await db.query("insert into realtime.messages(topic,extension,payload,event,private) values($1,'broadcast','{}','opinion',true),($2,'broadcast','{}','opinion',true),($1,'presence','{}','presence',true)", [topic(0), topic(1)]);
+        const as = (user: string, session = sessions[user]) => db.query("select set_config('request.jwt.claims',$1,true)", [JSON.stringify({ sub: user, session_id: session, role: "authenticated" })]);
+        const received = async (channel: string) => {
+          await db.query("select set_config('realtime.topic',$1,true)", [channel]);
+          return (await db.query("select * from realtime.messages")).rows.length;
+        };
+        await as(student);
+        await db.exec("set local role authenticated");
+        assert.equal(await received(topic(0)), 1);
+        assert.equal(await received(topic(1)), 0);
+        await db.exec("savepoint forged_peer_opinion");
+        await assert.rejects(db.query("insert into realtime.messages(topic,extension,payload,event,private) values($1,'broadcast','{}','opinion',true)", [topic(0)]), /row-level security/);
+        await db.exec("rollback to savepoint forged_peer_opinion");
+        for (const malformed of [`story-room:${room}:peers:x`, "story-room:not-a-room:peers:0", `story-room:${room.toUpperCase()}:peers:0`, `story-room:${room}:opinions`])
+          assert.equal(await received(malformed), 0);
+        for (const [user, session] of [[host, sessions[host]], [waiting, sessions[waiting]], [outsider, sessions[outsider]], [student, sessions[outsider]]]) {
+          await as(user, session);
+          assert.equal(await received(topic(0)), 0);
+        }
+        // Losing approval moves the channel on. The old topic admits nobody, and
+        // the new one admits only members who are still approved.
+        await db.exec("reset role");
+        await db.query("update public.members set state='kicked' where id=$1", [studentMember]);
+        await db.exec("set local role authenticated");
+        await as(classmate);
+        assert.equal(await received(topic(0)), 0);
+        assert.equal(await received(topic(1)), 1);
+        await as(student);
+        assert.equal(await received(topic(1)), 0);
+        await db.exec("reset role");
+        await db.query("delete from auth.sessions where id=$1", [sessions[classmate]]);
+        await db.exec("set local role authenticated");
+        await as(classmate);
+        assert.equal(await received(topic(1)), 0);
       } finally {
         await db.exec("reset role; rollback");
       }
