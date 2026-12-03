@@ -24,7 +24,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api as userApi, adminApi, supabase } from "@/lib/supabase";
+import { api as userApi, adminApi, lostAccess, supabase } from "@/lib/supabase";
 import {
   CATEGORIES,
   KINDS,
@@ -158,6 +158,8 @@ export function RoomView({
   const refreshAgain = useRef(false);
   const cancelScheduledRefresh = useRef<(() => void) | null>(null);
   const scheduleOwnRefresh = useRef<(() => void) | null>(null);
+  const refreshFailures = useRef(0);
+  const retryRefresh = useRef<((failures: number) => void) | null>(null);
   const previewAfterOwnSave = useRef<(() => void) | null>(null);
   const [error, setError] = useState("");
   const [sendError, setSendError] = useState("");
@@ -257,6 +259,7 @@ export function RoomView({
               },
             } : {}),
           });
+          refreshFailures.current = 0;
           if (result.unchanged) {
             if (ownAcknowledgementRef.current && requestId > ownAcknowledgementRef.current.refreshId)
               saveOwnAcknowledgement(null);
@@ -309,11 +312,21 @@ export function RoomView({
           setData(result);
           setError("");
         } catch (e) {
-          setError((e as Error).message);
-          setData(null);
-          setLiveOpinions([]);
-          snapshotRef.current = null;
-          saveOwnAcknowledgement(null);
+          const lost = lostAccess(e);
+          // Keep the room on screen through a failure that may pass, such as a
+          // network drop, a timeout or a concurrent reset, and retry soon. Clear it
+          // when the server says this account can no longer open the room.
+          if (!lost && snapshotRef.current?.room.id === roomId) {
+            setError("최신 내용을 불러오지 못했어요. 곧 다시 불러올게요.");
+          } else {
+            setError((e as Error).message);
+            setData(null);
+            setLiveOpinions([]);
+            snapshotRef.current = null;
+            saveOwnAcknowledgement(null);
+          }
+          refreshFailures.current = lost ? 0 : refreshFailures.current + 1;
+          if (!lost && !refreshAgain.current) retryRefresh.current?.(refreshFailures.current);
         }
       } while (refreshAgain.current);
     };
@@ -419,6 +432,13 @@ export function RoomView({
       }, Math.max(0, due - now));
     };
     scheduleOwnRefresh.current = () => scheduleRefresh("own");
+    // Retry a failed refresh before the next poll, backing off while failures
+    // continue. The random spread keeps a class from retrying at the same moment.
+    retryRefresh.current = (failures) => {
+      if (disposed || timeout !== undefined) return;
+      timeout = setTimeout(() => canPoll() ? flush() : cancelScheduled(),
+        Math.min(1000 * 2 ** failures, 16000) * (0.5 + Math.random()));
+    };
 
     let previewTimer: ReturnType<typeof setTimeout> | undefined;
     let previewRead: AbortController | undefined;
@@ -671,6 +691,7 @@ export function RoomView({
       cancelScheduled();
       if (cancelScheduledRefresh.current === cancelScheduled) cancelScheduledRefresh.current = null;
       scheduleOwnRefresh.current = null;
+      retryRefresh.current = null;
       previewAfterOwnSave.current = null;
       if (channel) void client.removeChannel(channel);
     };
@@ -802,7 +823,8 @@ export function RoomView({
     // detects new activity without requesting a full snapshot on every tick.
     const probe = async () => {
       try {
-        if (document.hidden || refreshInFlight.current) return;
+        // While refreshes fail, the retry schedule decides when to try again.
+        if (document.hidden || refreshInFlight.current || refreshFailures.current) return;
         const { data: version, error } = await supabase()
           .from("rooms")
           .select("revision,state,messages_epoch,ai_error")

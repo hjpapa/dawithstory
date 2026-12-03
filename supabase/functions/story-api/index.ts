@@ -27,6 +27,12 @@ function check(result: { data: any; error: any }) {
   if (result.error) throw new Error(result.error.message);
   return result.data;
 }
+// The room view keeps its last snapshot through other errors and closes for
+// 401, 403 and 404, so lost room access needs its own status.
+const accessStatus = new Map([
+  ["대화방을 찾을 수 없어요.", 404],
+  ["이 대화방에 접근할 수 없어요.", 403],
+]);
 async function getRoomAccess(
   roomId: string,
   actor: string | null,
@@ -619,6 +625,6 @@ Deno.serve(async (req) => {
     const exposed = /[가-힣]/.test(message)
       ? message
       : "요청을 처리하지 못했어요. 입력 내용을 확인해 주세요.";
-    return json({ error: exposed }, 400);
+    return json({ error: exposed }, accessStatus.get(exposed) ?? 400);
   }
 });

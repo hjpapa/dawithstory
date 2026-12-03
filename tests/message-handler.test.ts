@@ -24,6 +24,7 @@ const source = readFile("supabase/functions/story-api/index.ts", "utf8").then((c
 
 async function handler(options: {
   context?: ReturnType<typeof context> | null;
+  contextError?: string;
   invalidJwt?: boolean;
   flagged?: boolean;
   moderationGate?: Promise<void>;
@@ -64,7 +65,9 @@ async function handler(options: {
     rpc: async (name: string, payload: unknown) => {
       calls.push({ name, payload });
       if (name === "story_message_context")
-        return { data: Object.hasOwn(options, "context") ? options.context : context(), error: null };
+        return options.contextError
+          ? { data: null, error: { message: options.contextError } }
+          : { data: Object.hasOwn(options, "context") ? options.context : context(), error: null };
       if (name === "story_mutate")
         return options.mutateError
           ? { data: null, error: { message: options.mutateError } }
@@ -151,6 +154,20 @@ test("a context without host presence leaves the heartbeat check to story_mutate
   const { calls, invoke } = await handler({ context: c });
   assert.equal((await invoke()).status, 200);
   assert.equal(calls.at(-1)?.name, "story_mutate");
+});
+
+test("lost room access answers 403 or 404 so the room view can close", async () => {
+  for (const [message, status] of [["이 대화방에 접근할 수 없어요.", 403], ["대화방을 찾을 수 없어요.", 404]] as const) {
+    const { invoke } = await handler({ contextError: message });
+    const response = await invoke({ action: "snapshot" });
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error: message });
+  }
+  // A failure that may pass keeps 400, so the room view keeps its last snapshot.
+  const timeout = await handler({ contextError: "canceling statement due to statement timeout" });
+  assert.equal((await timeout.invoke({ action: "snapshot" })).status, 400);
+  const kicked = await handler({ mutateError: "이 대화방에 접근할 수 없어요." });
+  assert.equal((await kicked.invoke()).status, 403);
 });
 
 test("local and provider-flagged speech remain held, and final DB checks can reject a send", async () => {
