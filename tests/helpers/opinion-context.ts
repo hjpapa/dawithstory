@@ -229,7 +229,7 @@ export async function testMessageContext(db: PGlite) {
     assert.equal(teacher.isHost,true);
     assert.equal(teacher.me,null);
     await db.exec("reset role");
-    await db.query("update private.room_presence set host_seen_at=now()-interval '61 seconds' where room_id=$1", [f.room]);
+    await db.query("update private.room_presence set host_seen_at=now()-interval '91 seconds' where room_id=$1", [f.room]);
     await db.exec("set local role service_role");
     assert.equal((await query()).rows[0].value?.hostPresent,false);
     for (const [actor,session] of [[null,f.studentSession], [f.student,null], [f.host,f.studentSession], [f.student,crypto.randomUUID()]]) {

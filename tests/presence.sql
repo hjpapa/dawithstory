@@ -20,14 +20,19 @@ begin
  perform public.story_tick();
  if (select state from public.rooms where id=rid)<>'active' then raise exception 'FAIL tick paused a present host'; end if;
 
- -- A heartbeat after 60 seconds still pauses the room first.
- update private.room_presence set host_seen_at=now()-interval '61 seconds' where room_id=rid;
+ -- A hidden tab can wake only once a minute, so a heartbeat that old keeps the room open.
+ update private.room_presence set host_seen_at=now()-interval '75 seconds' where room_id=rid;
+ perform public.story_tick();
+ if (select state from public.rooms where id=rid)<>'active' then raise exception 'FAIL tick paused a host whose heartbeat slowed to once a minute'; end if;
+
+ -- A heartbeat after 90 seconds still pauses the room first.
+ update private.room_presence set host_seen_at=now()-interval '91 seconds' where room_id=rid;
  obj:=public.story_mutate(host,false,'heartbeat',jsonb_build_object('room_id',rid));
  if obj->>'state'<>'paused' or (select state from public.rooms where id=rid)<>'paused' then raise exception 'FAIL late heartbeat kept room active'; end if;
  if (select host_seen_at from private.room_presence where room_id=rid)<>now() then raise exception 'FAIL late heartbeat presence'; end if;
 
  -- Reopening marks the host present even when the last heartbeat is old.
- update private.room_presence set host_seen_at=now()-interval '61 seconds' where room_id=rid;
+ update private.room_presence set host_seen_at=now()-interval '91 seconds' where room_id=rid;
  perform public.story_mutate(host,false,'room_state',jsonb_build_object('room_id',rid,'state','active'));
  if (select state from public.rooms where id=rid)<>'active' or not private.host_present(rid) then raise exception 'FAIL reopen presence'; end if;
 

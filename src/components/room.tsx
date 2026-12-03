@@ -45,6 +45,7 @@ import { RoundOpinions } from "./round-opinions";
 import { speakerMessages, type Speaker } from "@/lib/plaza";
 import { aiRequestAllowed, clearSentDraft } from "@/lib/composer";
 import { broadcastsCover, peerChannelTopic, readPeerOpinion } from "@/lib/peer-broadcast";
+import { everyInBackground } from "@/lib/background-timer";
 import { AVATAR_CATALOG } from "../../supabase/functions/story-api/avatars";
 
 type RoomVersion = Pick<Room, "revision" | "state" | "messages_epoch" | "ai_error">;
@@ -907,10 +908,12 @@ export function RoomView({
   }, [probeRoomChanges, refresh, roomId]);
   useEffect(() => {
     if (!data?.isHost || data.canHeartbeat === false || demo) return;
-    const beat = () => api("heartbeat", { room_id: roomId }).catch(() => {});
+    // A hidden tab may wake only once a minute, so a failed heartbeat would
+    // leave a long gap. Send it again right away, once.
+    const send = () => api("heartbeat", { room_id: roomId });
+    const beat = () => send().catch(send).catch(() => {});
     beat();
-    const id = setInterval(beat, 15000);
-    return () => clearInterval(id);
+    return everyInBackground(15000, beat);
   }, [data?.isHost, data?.canHeartbeat, roomId, demo, api]);
   async function mutate(
     action: string,
