@@ -464,22 +464,25 @@ if (mode === "setup") {
       await new Promise((r) => setTimeout(r, 10000));
     }
   } else if (mode === "peers") {
-    // Run after flow. A visible opinion must reach approved students with its
-    // content on the private peer channel, which a session outside the room
-    // cannot join.
+    // Run after flow, which leaves the guest and the listener (other) approved.
+    // A visible opinion must reach approved students with its content on the
+    // private peer channel. The teacher cannot join it, and once a student is
+    // kicked the topic moves on, so the channel they still hold goes quiet.
     const roomPayload = { room_id: state.room.id };
     await good("room_state", { ...roomPayload, state: "active" });
     const before = await good("snapshot", roomPayload, guest.token);
     assert.ok(Number.isSafeInteger(before.room.peer_epoch), "apply the peer broadcast migration first");
-    const topic = `story-room:${state.room.id}:peers:${before.room.peer_epoch}`;
-    async function listen(session) {
+    const topic = (epoch) => `story-room:${state.room.id}:peers:${epoch}`;
+    const clients = [];
+    async function listen(session, channelTopic) {
       const client = createClient(root, key, {
         auth: { persistSession: false, autoRefreshToken: false },
       });
+      clients.push(client);
       await client.realtime.setAuth(session.token);
       const received = [];
       const channel = client
-        .channel(topic, { config: { private: true } })
+        .channel(channelTopic, { config: { private: true } })
         .on("broadcast", { event: "opinion" }, ({ payload }) => received.push(payload));
       const status = await new Promise((resolve) => {
         const timer = setTimeout(() => resolve("TIMED_OUT"), 15000);
@@ -489,33 +492,43 @@ if (mode === "setup") {
           resolve(value);
         });
       });
-      return { client, received, status };
+      return { received, status };
     }
-    const student = await listen(guest);
-    const outsider = await listen(other);
     try {
+      const listenerId = (await good("snapshot", roomPayload, other.token)).me.id;
+      const student = await listen(guest, topic(before.room.peer_epoch));
+      const kicked = await listen(other, topic(before.room.peer_epoch));
+      const teacher = await listen(host, topic(before.room.peer_epoch));
       assert.equal(student.status, "SUBSCRIBED", "approved student joins the peer channel");
-      assert.notEqual(outsider.status, "SUBSCRIBED", "session outside the room is refused");
-      const round = before.room.round_number + 1;
-      await good("next_round", { ...roomPayload, expected_round: before.room.round_number });
+      assert.equal(kicked.status, "SUBSCRIBED", "approved listener joins before the kick");
+      assert.notEqual(teacher.status, "SUBSCRIBED", "the teacher cannot join the student channel");
+      await good("member", { ...roomPayload, member_id: listenerId, state: "kicked" });
+      const after = await good("snapshot", roomPayload, guest.token);
+      assert.equal(after.room.peer_epoch, before.room.peer_epoch + 1, "a kick moves the peer channel on");
+      const moved = await listen(guest, topic(after.room.peer_epoch));
+      const refused = await listen(other, topic(after.room.peer_epoch));
+      assert.equal(moved.status, "SUBSCRIBED", "the remaining student joins the new topic");
+      assert.notEqual(refused.status, "SUBSCRIBED", "a kicked student cannot join the new topic");
+      await good("next_round", { ...roomPayload, expected_round: after.room.round_number });
       const content = "학생 채널 전달 검증 " + crypto.randomUUID();
       const saved = await good(
         "message",
-        { ...roomPayload, content, expected_round: round, client_id: crypto.randomUUID() },
+        { ...roomPayload, content, expected_round: after.room.round_number + 1, client_id: crypto.randomUUID() },
         guest.token,
       );
       let delivered;
       for (let i = 0; i < 30 && !delivered; i++) {
         await new Promise((resolve) => setTimeout(resolve, 500));
-        delivered = student.received.find((payload) => payload.message?.id === saved.id);
+        delivered = moved.received.find((payload) => payload.message?.id === saved.id);
       }
       assert.equal(delivered?.message.content, content, "visible opinion arrives with its content");
       assert.equal(delivered.message.user_id, undefined, "peer channel carries no account identifier");
-      assert.equal(outsider.received.length, 0);
-      console.log("PASS approved student receives visible opinions on the private peer channel; outside session refused");
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      assert.equal(kicked.received.length, 0, "the kicked student's open channel receives nothing more");
+      assert.equal(student.received.length, 0, "the old topic receives nothing more");
+      console.log("PASS peer channel delivers opinions to approved students; teacher refused; kicked student's channel goes quiet");
     } finally {
-      await student.client.removeAllChannels();
-      await outsider.client.removeAllChannels();
+      for (const client of clients) await client.removeAllChannels();
     }
   } else if (mode === "cleanup") {
     if (state.room) await good("delete_room", { room_id: state.room.id });
