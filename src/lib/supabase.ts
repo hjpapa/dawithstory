@@ -1,12 +1,25 @@
 "use client";
 import { createBrowserClient } from "@supabase/ssr";
+import { createClient } from "@supabase/supabase-js";
+import { authFailure } from "../../supabase/functions/story-api/auth-failure";
+import { createSessionFetch } from "./session-fetch";
 let instance: ReturnType<typeof createBrowserClient> | undefined;
 export function supabase() {
   instance ??= createBrowserClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    { global: { fetch: createSessionFetch() } },
   );
   return instance;
+}
+// Stage a new student's join in memory. A rejected name or unavailable room
+// must not replace the anonymous session currently saved on a shared tablet.
+export function temporaryStudentClient() {
+  return createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    { auth: { storageKey: "story-pending-student", persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } },
+  );
 }
 // status is 0 when the request never reached the server.
 export class ApiError extends Error {
@@ -27,15 +40,26 @@ export async function api<T = Record<string, unknown>>(
   payload: Record<string, unknown> = {},
   scope: "user" | "admin" = "user",
 ): Promise<T> {
-  const {
-    data: { session },
-  } = await supabase().auth.getSession();
+  // Admin requests use a separate HTTP-only cookie at the proxy.
+  if (scope === "admin") return apiWithToken<T>(action, payload, undefined, scope);
+  const { data, error } = await supabase().auth.getSession()
+    .catch((error: unknown) => ({ data: { session: null }, error }));
+  if (error) {
+    const failure = authFailure(error);
+    throw new ApiError(failure.message, failure.status);
+  }
+  if (!data.session?.access_token) throw new ApiError("로그인이 필요해요.", 401);
+  return apiWithToken<T>(action, payload, data.session.access_token, scope);
+}
+export async function apiWithToken<T>(
+  action: string, payload: Record<string, unknown>, token?: string, scope: "user" | "admin" = "user",
+): Promise<T> {
   const res = await fetch("/api/story", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Story-Scope": scope,
-      ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ action, ...payload }),
   }).catch(() => {

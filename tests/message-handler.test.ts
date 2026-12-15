@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { runInNewContext } from "node:vm";
 import { safety, incomingSafety } from "../supabase/functions/story-api/safety";
+import { AVATARS } from "../supabase/functions/story-api/avatars";
+import { authFailure } from "../supabase/functions/story-api/auth-failure";
 
 const actor = "10000000-0000-4000-8000-000000000001";
 const sessionId = "10000000-0000-4000-8000-000000000002";
@@ -26,6 +28,8 @@ async function handler(options: {
   context?: ReturnType<typeof context> | null;
   contextError?: string;
   invalidJwt?: boolean;
+  authError?: { status?: number; name?: string; code?: string };
+  authThrows?: boolean;
   flagged?: boolean;
   moderationGate?: Promise<void>;
   mutateError?: string;
@@ -36,6 +40,9 @@ async function handler(options: {
   const db = {
     auth: { getUser: async () => {
       calls.push({ name: "auth" });
+      if (options.authThrows) throw new TypeError("인증 서버 내부 오류");
+      if (options.authError)
+        return { data: { user: null }, error: { message: "인증 서버 내부 오류", ...options.authError } };
       return { data: { user: options.invalidJwt ? null : { id: actor, is_anonymous: true } }, error: null };
     } },
     from: (table: string) => {
@@ -74,13 +81,14 @@ async function handler(options: {
           : { data: { id: 1, visibility: (payload as any).p.visibility }, error: null };
       if (name === "story_config") return { data: {}, error: null };
       if (name === "story_session_valid") return { data: true, error: null };
+      if (name === "story_rate_limit") return { data: true, error: null };
       throw Error("Unexpected RPC: " + name);
     },
   };
   runInNewContext(await source, {
     createClient: () => db,
     createJobProcessor: () => async () => { calls.push({ name: "worker" }); },
-    AVATARS: [], safety,
+    AVATARS, safety, authFailure,
     incomingSafety: async (key: string | null, content: string, ask: boolean) => {
       calls.push({ name: "moderation" });
       await options.moderationGate;
@@ -127,6 +135,40 @@ test("invalid JWT and revoked session stop before moderation and mutation", asyn
   const revoked = await handler({ context: null });
   assert.equal((await revoked.invoke()).status, 401);
   assert.deepEqual(revoked.calls.map((call) => call.name), ["auth", "story_message_context"]);
+});
+
+test("temporary Auth failures stop reads and writes without reporting an expired login", async () => {
+  for (const options of [
+    { authError: { status: 503 } },
+    { authError: { status: 0, name: "AuthRetryableFetchError" } },
+    { authError: { status: 408 } },
+    { authError: { code: "request_timeout" } },
+    { authError: { status: 429 } },
+    { authThrows: true },
+  ]) {
+    for (const action of ["snapshot", "message", "heartbeat"]) {
+      const { calls, invoke } = await handler(options);
+      const response = await invoke({ action });
+      assert.equal(response.status, options.authError?.status === 429 ? 429 : 503);
+      const { error } = await response.json();
+      assert.match(error, /다시 시도/);
+      assert.doesNotMatch(error, /만료|내부 오류/);
+      assert.deepEqual(calls.map(c => c.name), action === "heartbeat" ? ["story_config", "auth"] : ["auth"]);
+    }
+  }
+});
+
+test("rejected credentials and removed sessions still close the room", async () => {
+  for (const authError of [
+    { status: 401 }, { status: 403 }, { status: 400, code: "bad_jwt" },
+    { status: 400, name: "AuthSessionMissingError" }, { code: "session_expired" },
+  ]) {
+    for (const action of ["snapshot", "heartbeat"]) {
+      const { calls, invoke } = await handler({ authError });
+      assert.equal((await invoke({ action })).status, 401);
+      assert.equal(calls.at(-1)?.name, "auth");
+    }
+  }
 });
 
 test("preflight preserves room, member, AI permission, and edit-round gates", async () => {
@@ -190,14 +232,45 @@ test("non-message actions retain the existing config and session validation", as
   assert.deepEqual(calls.map((call) => call.name), ["story_config", "auth", "story_session_valid"]);
 });
 
+test("students can join with original, snack and hobby characters but only from the catalog", async () => {
+  const { calls, invoke } = await handler();
+  const join = (avatar: string) => invoke({ action: "join", code: "CLASS123", nickname: "별이", avatar });
+  for (const avatar of ["🐰", "🍓", "🎨"]) {
+    assert.equal((await join(avatar)).status, 200);
+    assert.equal(calls.at(-1)?.name, "story_mutate");
+    assert.equal(calls.at(-1)?.payload.p.avatar, avatar);
+  }
+  assert.equal((await join("unknown")).status, 400);
+  assert.equal(calls.filter((c) => c.name === "story_mutate").length, 3);
+});
+
+test("shared tablet identifies only the signed-in student's nickname and avatar, with this room first", async () => {
+  const code = "CLASS123";
+  const self = { user_id: actor, nickname: "별이", avatar: "🐰", state: "waiting", "rooms.code": code };
+  const other = { ...self, user_id: "other", nickname: "다른 학생" };
+  const inspect = async (members: typeof self[], invitation = code) => {
+    const { invoke, calls } = await handler({ tables: { members } });
+    const result = await invoke({ action: "join_identity", code: invitation, user_id: "other" });
+    assert.equal(result.status, 200);
+    assert.ok(calls.some(c => c.name === "story_session_valid"));
+    assert.ok(!calls.some(c => c.name === "story_mutate"));
+    return result.json();
+  };
+  const recent = { ...self, nickname: "구름", "rooms.code": "OTHER123" };
+  assert.deepEqual(await inspect([other, recent, self]), { profile: { nickname: "별이", avatar: "🐰" }, inRoom: true });
+  assert.deepEqual(await inspect([other, recent]), { profile: { nickname: "구름", avatar: "🐰" }, inRoom: false });
+  assert.deepEqual(await inspect([other]), { profile: null, inRoom: false });
+});
+
 test("pending and unchanged snapshots use current access without loading content or an AI key", async () => {
   const pendingContext = context();
   pendingContext.me.state = "waiting";
+  Object.assign(pendingContext.room, { kind: "debate", topic: "Private topic", code: "CLASS123" });
   const pending = await handler({ context: pendingContext });
   const pendingResponse = await pending.invoke({ action: "snapshot" });
   assert.equal(pendingResponse.status, 200);
   assert.deepEqual(await pendingResponse.json(), {
-    room: { id: roomId, title: "Fixture room", state: "active" },
+    room: { id: roomId, title: "Fixture room", state: "active", kind: "debate" },
     me: pendingContext.me,
     waiting: true,
   });

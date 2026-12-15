@@ -36,6 +36,7 @@ import {
 } from "@/lib/domain";
 import { Header, Loading, Mascot, Modal, Notice } from "./ui";
 import { Plaza } from "./plaza";
+import { ConversationGuide } from "./conversation-guide";
 import { PraiseBoard } from "./praise-board";
 import { PresenterPicker } from "./presenter-picker";
 import { InviteDialog } from "./invite-dialog";
@@ -466,15 +467,16 @@ export function RoomView({
     return (
       <>
         <Header />
-        <main className="center-state">
-          <Mascot size={190} />
-          <span className="badge yellow">입장 대기 중</span>
-          <h1>문을 똑똑, 두드렸어요!</h1>
-          <p>
-            <b>{data.room.title}</b>의 진행자가 확인하고 있어요.
-            <br />
-            승인되면 자동으로 대화방에 들어가요.
-          </p>
+        <main className="waiting-room">
+          <div className="waiting-status" role="status">
+            <Mascot size={138} />
+            <div>
+              <span className="badge yellow">입장 대기 중</span>
+              <h1>{data.room.title}</h1>
+              <p>진행자가 승인하면 자동으로 입장해요.</p>
+            </div>
+          </div>
+          <ConversationGuide kind={data.room.kind} />
           <Link href="/" className="text-button">
             처음으로 돌아가기
           </Link>

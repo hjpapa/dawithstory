@@ -2,6 +2,7 @@ begin;
 select set_config('request.jwt.claims','{"role":"service_role"}',true);
 do $$
 declare host uuid:=gen_random_uuid(); stranger uuid:=gen_random_uuid(); uid uuid; rid uuid; mid uuid; msgid bigint; obj jsonb; n integer; denied boolean; i integer; cid uuid:=gen_random_uuid();
+ next_student uuid:=gen_random_uuid(); room_code text;
 begin
  insert into auth.users(id,email,is_anonymous) values(host,'fixture-host@example.invalid',false),(stranger,'fixture-stranger@example.invalid',false);
  insert into public.profiles(id,email,status) values(host,'fixture-host@example.invalid','approved'),(stranger,'fixture-stranger@example.invalid','pending');
@@ -22,6 +23,13 @@ begin
  obj:=public.story_mutate(uid,false,'message',jsonb_build_object('room_id',rid,'content','근거를 함께 살펴봐요','client_id',cid));msgid:=(obj->>'id')::bigint;
  perform public.story_mutate(uid,false,'message',jsonb_build_object('room_id',rid,'content','근거를 함께 살펴봐요','client_id',cid));
  if (select count(*) from public.messages where room_id=rid and client_id=cid)<>1 then raise exception 'FAIL duplicate message';end if;
+ select code into room_code from public.rooms where id=rid;
+ obj:=public.story_mutate(uid,false,'join',jsonb_build_object('code',room_code,'nickname','기존 학생','avatar','🐰'));
+ if (obj->>'id')::uuid<>mid or obj->>'state'<>'approved' then raise exception 'FAIL returning student lost membership';end if;
+ insert into auth.users(id,is_anonymous) values(next_student,true);
+ obj:=public.story_mutate(next_student,false,'join',jsonb_build_object('code',room_code,'nickname','새 학생','avatar','🐻'));
+ if (obj->>'id')::uuid=mid or obj->>'state'<>'waiting' then raise exception 'FAIL new student inherited membership';end if;
+ if not exists(select 1 from public.messages where id=msgid and member_id=mid and user_id=uid) then raise exception 'FAIL previous opinion owner changed';end if;
  denied:=false;begin perform public.story_mutate(stranger,false,'message',jsonb_build_object('room_id',rid,'content','침입','client_id',gen_random_uuid()));exception when others then denied:=true;end;if not denied then raise exception 'FAIL cross-room write';end if;
  denied:=false;begin perform public.story_mutate(uid,false,'ask_ai',jsonb_build_object('room_id',rid,'content','요약해줘','client_id',gen_random_uuid()));exception when others then denied:=true;end;if not denied then raise exception 'FAIL unauthorized AI';end if;
  perform public.story_mutate(host,false,'praise',jsonb_build_object('room_id',rid,'message_id',msgid,'category','reason','reason','근거를 살폈어요'));

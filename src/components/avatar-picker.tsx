@@ -1,29 +1,35 @@
 "use client";
 import { useState } from "react";
+import { Check, ChevronRight, LayoutGrid } from "lucide-react";
 import {
   AVATAR_CATALOG,
   AVATAR_GROUPS,
 } from "../../supabase/functions/story-api/avatars";
 import { Modal } from "./ui";
+
+const favorites = [
+  "🐰", "🐻", "🐱", "🐯", "🐳", "🦋",
+  "🦕", "🤖", "🍓", "🍩", "⚽", "🚀",
+];
+const starters = AVATAR_CATALOG.filter((a) => favorites.includes(a.emoji));
+
 export function AvatarPicker({
   value,
   onChange,
+  disabled = false,
 }: {
   value: string;
   onChange: (avatar: string) => void;
+  disabled?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const [group, setGroup] = useState<string>(AVATAR_GROUPS[0]);
+  const [group, setGroup] = useState<(typeof AVATAR_GROUPS)[number] | null>(null);
   const selected =
     AVATAR_CATALOG.find((a) => a.emoji === value) || AVATAR_CATALOG[0];
-  const preview = AVATAR_CATALOG.slice(0, 7);
-  preview.push(
-    preview.some((a) => a.emoji === value) ? AVATAR_CATALOG[7] : selected,
-  );
+  const preview = starters.includes(selected) ? starters : [...starters.slice(0, -1), selected];
   return (
-    <fieldset className="avatar-field">
+    <fieldset className="avatar-field" disabled={disabled}>
       <legend>
-        오늘의 나를 골라요 <span>내 아바타</span>
+        나의 캐릭터 <span aria-live="polite">{selected.name}</span>
       </legend>
       <div className="avatar-picker">
         {preview.map((a) => (
@@ -32,25 +38,28 @@ export function AvatarPicker({
             key={a.emoji}
             className={a.emoji === value ? "selected" : ""}
             aria-label={a.name}
+            title={a.name}
             aria-pressed={a.emoji === value}
             onClick={() => onChange(a.emoji)}
           >
             {a.emoji}
+            {a.emoji === value && <Check size={16} strokeWidth={3} aria-hidden="true" />}
           </button>
         ))}
       </div>
       <button
         type="button"
         className="avatar-more"
-        onClick={() => setOpen(true)}
+        aria-haspopup="dialog"
+        onClick={() => setGroup(selected.group)}
       >
-        <span>{selected.name}</span>
-        <b>50종 모두 보기 →</b>
+        <LayoutGrid size={16} aria-hidden="true" />
+        캐릭터 {AVATAR_CATALOG.length}종 모두 보기
+        <ChevronRight size={16} aria-hidden="true" />
       </button>
-      {open && (
-        <Modal title="나를 닮은 친구를 골라요" close={() => setOpen(false)}>
-          <p>동물부터 상상 속 친구까지, 50명의 친구가 기다려요.</p>
-          <div className="avatar-categories" aria-label="캐릭터 종류">
+      {group && (
+        <Modal className="avatar-dialog" title="나를 닮은 친구를 골라요" close={() => setGroup(null)}>
+          <div className="avatar-categories" role="group" aria-label="캐릭터 종류">
             {AVATAR_GROUPS.map((g) => (
               <button
                 type="button"
@@ -72,11 +81,12 @@ export function AvatarPicker({
                 className={a.emoji === value ? "selected" : ""}
                 onClick={() => {
                   onChange(a.emoji);
-                  setOpen(false);
+                  setGroup(null);
                 }}
               >
-                <span>{a.emoji}</span>
+                <span aria-hidden="true">{a.emoji}</span>
                 <b>{a.name}</b>
+                {a.emoji === value && <Check size={16} strokeWidth={3} aria-hidden="true" />}
               </button>
             ))}
           </div>

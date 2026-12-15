@@ -1,6 +1,7 @@
 import { safety, incomingSafety } from "./safety.ts";
 import { createJobProcessor } from "./worker.ts";
 import { AVATARS } from "./avatars.ts";
+import { authFailure } from "./auth-failure.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.117.2";
 const url = Deno.env.get("SUPABASE_URL")!;
 const db = createClient(url, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -124,7 +125,7 @@ async function snapshot(
   const incremental = !exporting && sync?.epoch === room.messages_epoch && sync?.host === isHost && Number.isSafeInteger(sync?.after) && sync!.after! >= 0;
   if (!isHost && me.state === "waiting")
     return {
-      room: { id: room.id, title: room.title, state: room.state },
+      room: { id: room.id, title: room.title, state: room.state, kind: room.kind },
       me,
       waiting: true,
     };
@@ -241,6 +242,24 @@ Deno.serve(async (req) => {
       },
     });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+  const authenticate = async () => {
+    const bearer = req.headers.get("authorization")?.replace(/^Bearer /i, "");
+    if (!bearer) return json({ error: "로그인이 필요해요." }, 401);
+    const result = await measure("auth", () => db.auth.getUser(bearer))
+      .catch((error: unknown) => ({ data: { user: null }, error }));
+    if (result.error) {
+      const { status, message } = authFailure(result.error);
+      return json({ error: message }, status);
+    }
+    if (!result.data.user)
+      return json({ error: "로그인이 만료됐어요. 다시 접속해 주세요." }, 401);
+    const claims = JSON.parse(
+      atob(bearer.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
+    );
+    if (!uuid.test(claims.session_id || ""))
+      return json({ error: "로그인이 만료됐어요. 다시 로그인해 주세요." }, 401);
+    return { user: result.data.user, sessionId: claims.session_id };
+  };
   try {
     const raw = await req.text();
     if (raw.length > 20000) return json({ error: "내용이 너무 길어요." }, 413);
@@ -252,20 +271,12 @@ Deno.serve(async (req) => {
     // The user API verifies the JWT before the service-only preflight combines
     // current session, room access, configuration, and moderation-key reads.
     if (!adminToken && ["message", "edit_message", "ask_ai", "snapshot"].includes(action)) {
-      const bearer = req.headers.get("authorization")?.replace(/^Bearer /i, "");
-      if (!bearer) return json({ error: "로그인이 필요해요." }, 401);
-      const result = await measure("auth", () => db.auth.getUser(bearer));
-      if (result.error || !result.data.user)
-        return json({ error: "로그인이 만료됐어요. 다시 접속해 주세요." }, 401);
-      user = result.data.user;
-      const claims = JSON.parse(
-        atob(bearer.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
-      );
-      if (!uuid.test(claims.session_id || ""))
-        return json({ error: "로그인이 만료됐어요. 다시 로그인해 주세요." }, 401);
+      const viewer = await authenticate();
+      if (viewer instanceof Response) return viewer;
+      user = viewer.user;
       if (!uuid.test(p.room_id || "")) throw new Error("대화방 주소를 확인해 주세요.");
       roomContext = check(await measure("context", () => db.rpc("story_message_context", {
-        p_actor: user.id, p_session: claims.session_id, p_room: p.room_id,
+        p_actor: user.id, p_session: viewer.sessionId, p_room: p.room_id,
         ...(action === "snapshot" ? { p_include_ai_key: false } : {}),
       })));
       if (!roomContext)
@@ -350,21 +361,14 @@ Deno.serve(async (req) => {
       return json({ ok: allowed }, allowed ? 200 : 429);
     }
     if (!admin && !roomContext) {
-      const bearer = req.headers.get("authorization")?.replace(/^Bearer /i, "");
-      if (!bearer) return json({ error: "로그인이 필요해요." }, 401);
-      const result = await measure("auth", () => db.auth.getUser(bearer));
-      if (result.error || !result.data.user)
-        return json({ error: "로그인이 만료됐어요. 다시 접속해 주세요." }, 401);
-      user = result.data.user;
-      const claims = JSON.parse(
-        atob(bearer.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
-      );
+      const viewer = await authenticate();
+      if (viewer instanceof Response) return viewer;
+      user = viewer.user;
       if (
-        !uuid.test(claims.session_id || "") ||
         !check(
           await measure("session", () => db.rpc("story_session_valid", {
             p_user: user.id,
-            p_session: claims.session_id,
+            p_session: viewer.sessionId,
           })),
         )
       )
@@ -372,6 +376,18 @@ Deno.serve(async (req) => {
           { error: "로그인이 만료됐어요. 다시 로그인해 주세요." },
           401,
         );
+    }
+    if (action === "join_identity") {
+      if (!user?.is_anonymous) return json({ error: "참여자 접속이 필요해요." }, 403);
+      if (typeof p.code !== "string" || !/^[A-Z0-9]{8}$/.test(p.code))
+        return json({ error: "초대 코드 8자리를 확인해 주세요." }, 400);
+      const current = check(await db.from("members").select("nickname,avatar,rooms!inner(code)")
+        .eq("user_id", user.id).eq("rooms.code", p.code).maybeSingle());
+      if (current) return json({ profile: { nickname: current.nickname, avatar: current.avatar }, inRoom: true });
+      // The device may be changing hands between two different classes.
+      const previous = check(await db.from("members").select("nickname,avatar")
+        .eq("user_id", user.id).order("created_at", { ascending: false }).limit(1).maybeSingle());
+      return json({ profile: previous, inRoom: false });
     }
     if (action === "me") {
       if (admin) return json({ admin: true });

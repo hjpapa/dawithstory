@@ -11,6 +11,7 @@ import { useMemo } from "react";
 import type { Message, Snapshot } from "@/lib/domain";
 import { plazaSeats, type Speaker } from "@/lib/plaza";
 import { Mascot } from "./ui";
+import { ConversationGuide } from "./conversation-guide";
 
 export function Plaza({
   data,
@@ -36,6 +37,9 @@ export function Plaza({
   const presenters = room.speaker_ids
     ? approved.filter((m) => room.speaker_ids!.includes(m.id))
     : null;
+  const listening = room.speaker_ids && !room.speaker_ids.includes(me?.id ?? "");
+  const showGuide = !isHost && room.state !== "ended" &&
+    (room.state === "paused" || !room.round_open || listening);
   const seats = plazaSeats(approved.length);
   const { historyByMember, spoken, hostMessage, aiMessage } = useMemo(() => {
     const historyByMember = new Map<string, { count: number; latest?: Message }>();
@@ -63,12 +67,9 @@ export function Plaza({
   return (
     <>
       <div className="plaza-heading">
-        <div>
-          <span className="plaza-eyebrow">OUR STORY SQUARE</span>
-          <h2>
-            우리의 이야기 광장 <span>🌱</span>
-          </h2>
-        </div>
+        <h2>
+          우리의 이야기 광장 <span>🌱</span>
+        </h2>
         <span className="plaza-round">{room.round_number}번째 차례</span>
       </div>
       <div className="round-bar">
@@ -150,6 +151,7 @@ export function Plaza({
           </span>
         </div>
       )}
+      {showGuide && <ConversationGuide kind={room.kind} compact />}
       <div className="plaza-scroll">
         <div
           className={`plaza-ground ${seats.columns === 5 ? "plaza-crowd" : ""}`}

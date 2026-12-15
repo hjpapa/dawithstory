@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   AVATARS,
   AVATAR_CATALOG,
+  AVATAR_GROUPS,
 } from "../supabase/functions/story-api/avatars";
 import {
   plazaSeats,
@@ -10,11 +11,13 @@ import {
   latestVisibleMessage,
 } from "../src/lib/plaza";
 import type { Message } from "../src/lib/domain";
-test("all 50 named characters are distinct and retain the original avatars", () => {
-  assert.equal(AVATARS.length, 50);
-  assert.equal(new Set(AVATARS).size, 50);
-  assert.equal(new Set(AVATAR_CATALOG.map((a) => a.name)).size, 50);
-  for (const a of ["🐰", "🐻", "🐱", "🐼", "🐸", "🦊", "🐨", "🐥"])
+test("each avatar group has ten distinct named characters and retains the original avatars", () => {
+  assert.equal(AVATARS.length, 70);
+  assert.equal(new Set(AVATARS).size, AVATARS.length);
+  assert.equal(new Set(AVATAR_CATALOG.map((a) => a.name)).size, AVATARS.length);
+  for (const group of AVATAR_GROUPS)
+    assert.equal(AVATAR_CATALOG.filter((a) => a.group === group).length, 10);
+  for (const a of ["🐰", "🐻", "🐱", "🐼", "🐸", "🦊", "🐨", "🐥", "🍓", "🚀"])
     assert.ok(AVATARS.includes(a));
 });
 test("every occupancy through 30 seats has a distinct place and a reserved host", () => {

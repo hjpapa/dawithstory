@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import type { RealtimeChannel, RealtimePostgresChangesPayload } from "@supabase/supabase-js";
+import type { AuthChangeEvent, Session, RealtimeChannel, RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { api as userApi, adminApi, lostAccess, supabase } from "@/lib/supabase";
 import type { Message, Room, Snapshot } from "@/lib/domain";
 import { broadcastsCover, peerChannelTopic, readPeerOpinion } from "@/lib/peer-broadcast";
@@ -23,6 +23,25 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   setSelected: Dispatch<SetStateAction<Selection>>;
 }) {
   const api = adminView ? adminApi : userApi;
+  useEffect(() => {
+    if (demo || adminView) return;
+    // Another tab can hand this tablet to a different student. Discard the
+    // previous viewer's drafts, realtime subscriptions and incremental cursor.
+    let viewer: string | null | undefined;
+    const { data } = supabase().auth.onAuthStateChange((_event: AuthChangeEvent, session: Session | null) => {
+      const next = session?.user.id ?? null;
+      if (viewer !== undefined && viewer !== next) window.location.reload();
+      viewer = next;
+    });
+    const restored = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener("pageshow", restored);
+    return () => {
+      data.subscription.unsubscribe();
+      window.removeEventListener("pageshow", restored);
+    };
+  }, [demo, adminView]);
   const [snapshot, setData] = useState<Snapshot | null>(initial || null);
   const [liveOpinions, setLiveOpinions] = useState<Message[]>([]);
   const [ownAcknowledgement, setOwnAcknowledgement] = useState<OwnAcknowledgement | null>(null);
