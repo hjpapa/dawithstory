@@ -44,6 +44,7 @@ import { DiscussionReview } from "./discussion-review";
 import { RoundOpinions } from "./round-opinions";
 import { speakerMessages, type Speaker } from "@/lib/plaza";
 import { aiRequestAllowed, clearSentDraft } from "@/lib/composer";
+import { openingSlot } from "@/lib/opinion-start";
 import type { Selection } from "@/lib/room-sync";
 import { useRoomSync } from "./use-room-sync";
 import { AVATAR_CATALOG } from "../../supabase/functions/story-api/avatars";
@@ -352,6 +353,7 @@ export function RoomView({
             stance: messageStance,
             client_id: pendingSend.current.id,
             expected_round: data.room.round_number,
+            opening_slot: !editing && !isAiRequest ? openingSlot(data) : undefined,
             ...(editing ? {
               message_id: editing.original.id,
               expected_edit_id: editing.original.edit_client_id ?? null,

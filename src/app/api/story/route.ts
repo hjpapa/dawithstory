@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
+import { setTimeout as delay } from "node:timers/promises";
 import { isAdmin } from "@/lib/admin";
 import { enterRoomRequest } from "@/lib/room-requests";
+import { openingDelay } from "@/lib/opinion-start";
 export const maxDuration = 60;
 export async function POST(req: NextRequest) {
   const started = performance.now();
@@ -35,6 +37,9 @@ export async function POST(req: NextRequest) {
         { status: 401 },
       );
     const queued = performance.now();
+    const pace = openingDelay(body.action, body.opening_slot);
+    delete body.opening_slot;
+    if (pace) await delay(pace, undefined, { signal: req.signal });
     release = await enterRoomRequest(body.room_id, body.action, req.signal);
     const upstreamStarted = performance.now();
     const queueTiming = `room_wait;dur=${(upstreamStarted - queued).toFixed(1)}`;
