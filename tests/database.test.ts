@@ -62,6 +62,7 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
         "opinion-broadcast.sql",
         "presence.sql",
         "peer-broadcast.sql",
+        "peer-room-filter.sql",
       ]) {
         const sql = (await readFile(`tests/${file}`, "utf8")).replace(
           /^begin;|^rollback;/gm,

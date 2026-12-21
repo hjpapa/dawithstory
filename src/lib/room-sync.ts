@@ -47,7 +47,7 @@ export function revisionOnlyActivity(left: Room, right: Room) {
   const after = left as unknown as Record<string, unknown>;
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].every((key) =>
     // Rows from a database without the host presence migration still carry host_seen_at.
-    key === "revision" || key === "host_seen_at" ||
+    key === "revision" || key === "host_seen_at" || key === "control_room_id" ||
     JSON.stringify(before[key]) === JSON.stringify(after[key]),
   );
 }

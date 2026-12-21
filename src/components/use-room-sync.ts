@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import type { AuthChangeEvent, Session, RealtimeChannel, RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { api as userApi, adminApi, lostAccess, supabase } from "@/lib/supabase";
 import type { Message, Room, Snapshot } from "@/lib/domain";
-import { broadcastsCover, peerChannelTopic, readPeerOpinion } from "@/lib/peer-broadcast";
+import { broadcastsCover, peerChannelTopic, readPeerOpinion, roomChangeColumn } from "@/lib/peer-broadcast";
 import { everyInBackground } from "@/lib/background-timer";
 import {
   canPreviewPeerOpinions, keptSelection, liveOpinionsAfterSnapshot, liveView, ownAcknowledgementExpired,
@@ -74,6 +74,8 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const retryRefresh = useRef<((failures: number) => void) | null>(null);
   // Revisions whose opinions arrived on the peer channel while it was open.
   const peerBroadcasts = useRef<{ ready: boolean; revisions: Set<number> } | null>(null);
+  const [readyPeerTopic, setReadyPeerTopic] = useState<string | null>(null);
+  const observePeerRevision = useRef<((revision: number) => void) | null>(null);
   const previewAfterOwnSave = useRef<(() => void) | null>(null);
   const [waiting, setWaiting] = useState(false);
   const refresh = useCallback(async () => {
@@ -147,6 +149,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const realtimeRole = snapshot?.room.id === roomId
     ? snapshot.isHost ? "host" : "member"
     : null;
+  const peerTopic = !demo && !adminView && snapshot?.room.id === roomId && canPreviewPeerOpinions(snapshot)
+    ? peerChannelTopic(snapshot.room) : null;
+  const roomColumn = roomChangeColumn(snapshot?.room, peerTopic, readyPeerTopic);
   useEffect(() => {
     if (snapshotRef.current?.room.id !== roomId) void refresh();
     if (demo) return;
@@ -381,6 +386,12 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       ownSaveQueued = true;
       scheduleParticipantPreview();
     };
+    // The private event now supplies the revision too. Recover gaps with the
+    // existing bounded incremental read, without querying for intact bursts.
+    if (roomColumn === "control_room_id") observePeerRevision.current = (revision) => {
+      wantedRevision = Math.max(wantedRevision, revision);
+      scheduleParticipantPreview();
+    };
 
     const subscribe = async () => {
       if (!realtimeRole) return;
@@ -388,14 +399,14 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       if (!session || disposed) return;
       await client.realtime.setAuth(session.access_token);
       if (disposed) return;
-      const roomChannel = client.channel("room:" + roomId, {
+      const roomChannel = client.channel(`room:${roomId}:${roomColumn}`, {
         config: { postgres_changes_options: { wait: true } },
       });
       channel = roomChannel;
       roomChannel
         .on(
           "postgres_changes",
-          { event: "*", schema: "public", table: "rooms", filter: `id=eq.${roomId}` },
+          { event: "*", schema: "public", table: "rooms", filter: `${roomColumn}=eq.${roomId}` },
           ({ eventType, new: changedRoom }: RealtimePostgresChangesPayload<Room>) => {
             const current = snapshotRef.current?.room;
             if (
@@ -415,7 +426,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
             if (eventType === "UPDATE" && current?.id === roomId && sameRoomVersion(changedRoom, current))
               return;
             const background = eventType === "UPDATE" && current && revisionOnlyActivity(changedRoom, current);
-            if (background && participant && canPreviewPeerOpinions(snapshotRef.current) &&
+            // A control event (e.g. teacher speech) will never be in the peer
+            // feed. Read the snapshot without waiting for a peer broadcast.
+            if (background && roomColumn === "id" && participant && canPreviewPeerOpinions(snapshotRef.current) &&
                 subscribed && canPoll() && !accessInvalidated) {
               wantedRevision = Math.max(wantedRevision, changedRoom.revision);
               scheduleParticipantPreview();
@@ -509,13 +522,12 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       scheduleOwnRefresh.current = null;
       retryRefresh.current = null;
       previewAfterOwnSave.current = null;
+      observePeerRevision.current = null;
       if (channel) void client.removeChannel(channel);
     };
-  }, [refresh, roomId, demo, adminView, realtimeRole, invalidateOwnAcknowledgement]);
+  }, [refresh, roomId, demo, adminView, realtimeRole, roomColumn, invalidateOwnAcknowledgement]);
   // Students take classmates' visible opinions from a private channel instead
   // of each reading them after every revision change.
-  const peerTopic = !demo && !adminView && snapshot?.room.id === roomId && canPreviewPeerOpinions(snapshot)
-    ? peerChannelTopic(snapshot.room) : null;
   useEffect(() => {
     if (!peerTopic) return;
     const client = supabase();
@@ -538,7 +550,10 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
             return;
           for (const revision of broadcasts.revisions)
             if (revision <= current.room.revision) broadcasts.revisions.delete(revision);
-          if (event.revision > current.room.revision) broadcasts.revisions.add(event.revision);
+          if (event.revision > current.room.revision) {
+            broadcasts.revisions.add(event.revision);
+            observePeerRevision.current?.(event.revision);
+          }
           const { message } = event;
           if (message.member_id === current.me.id ||
               current.messages.some((known) => known.id === message.id)) return;
@@ -548,6 +563,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
         .subscribe((status: string) => {
           if (disposed) return;
           broadcasts.ready = status === "SUBSCRIBED";
+          setReadyPeerTopic(broadcasts.ready ? peerTopic : null);
           // Opinions sent while the channel was down never arrive, so their
           // revisions still need a read.
           if (!broadcasts.ready) broadcasts.revisions.clear();
@@ -556,6 +572,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     void subscribe().catch(() => {});
     return () => {
       disposed = true;
+      setReadyPeerTopic(null);
       if (peerBroadcasts.current === broadcasts) peerBroadcasts.current = null;
       if (channel) void client.removeChannel(channel);
     };

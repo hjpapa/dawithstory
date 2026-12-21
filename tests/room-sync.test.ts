@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Message, Room, Snapshot } from "../src/lib/domain";
-import { broadcastsCover, readPeerOpinion } from "../src/lib/peer-broadcast";
+import { broadcastsCover, peerChannelTopic, readPeerOpinion, roomChangeColumn } from "../src/lib/peer-broadcast";
 import {
   keptSelection, liveOpinionsAfterSnapshot, liveView, ownAcknowledgementExpired, revisionOnlyActivity,
   sameRealtimeScope, snapshotMessages, staleSnapshot,
@@ -26,6 +26,21 @@ const student = (change: Partial<Snapshot> = {}): Snapshot => ({
 });
 const teacher = (change: Partial<Snapshot> = {}): Snapshot =>
   student({ me: null, isHost: true, canHeartbeat: true, ...change });
+
+test("only a connected peer in the current channel can skip duplicate room updates", () => {
+  const current = room({ control_room_id: null });
+  const topic = peerChannelTopic(current);
+  assert.equal(roomChangeColumn(current, topic, topic), "control_room_id");
+  assert.equal(roomChangeColumn(room({ control_room_id: roomId }), topic, topic), "control_room_id");
+  assert.equal(roomChangeColumn(room(), topic, topic), "id", "older schema");
+  assert.equal(roomChangeColumn(current, null, null), "id", "teacher or waiting");
+  assert.equal(roomChangeColumn(current, topic, null), "id", "disconnected");
+  const rotated = room({ ...current, peer_epoch: 1 });
+  assert.equal(roomChangeColumn(rotated, peerChannelTopic(rotated), topic), "id", "rejoining after a kick");
+  assert.equal(roomChangeColumn(rotated, topic, topic), "id", "stale subscription");
+  assert.equal(revisionOnlyActivity({ ...current, revision: 6, control_room_id: roomId }, current), true);
+  assert.equal(revisionOnlyActivity({ ...current, revision: 6, messages_epoch: 1 }, current), false);
+});
 
 test("an older snapshot cannot undo the room a teacher's change returned", () => {
   const confirmed = { id: roomId, revision: 6 };

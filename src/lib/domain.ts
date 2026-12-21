@@ -38,6 +38,8 @@ export type Room = {
   messages_epoch?: number;
   // Absent before the peer broadcast migration.
   peer_epoch?: number;
+  // Null on a peer opinion, absent until the room filter migration.
+  control_room_id?: string | null;
 };
 export type Member = {
   id: string;

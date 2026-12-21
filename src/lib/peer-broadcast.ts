@@ -13,6 +13,13 @@ export function peerChannelTopic(room: Pick<Room, "id" | "peer_epoch">) {
   return Number.isSafeInteger(room.peer_epoch) ? `story-room:${room.id}:peers:${room.peer_epoch}` : null;
 }
 
+// Only a confirmed subscription to this exact peer epoch can replace the
+// per-opinion room notifications. A null column still means the DB supports it.
+export function roomChangeColumn(room: Room | undefined, peerTopic: string | null, readyTopic: string | null) {
+  return room && room.control_room_id !== undefined && peerTopic && peerTopic === readyTopic &&
+    peerTopic === peerChannelTopic(room) ? "control_room_id" : "id";
+}
+
 // Accepts only what the database sends: a visible member opinion of this room
 // and the scope it was saved in. Unknown fields are dropped.
 export function readPeerOpinion(payload: unknown, roomId: string): PeerOpinionEvent | null {
