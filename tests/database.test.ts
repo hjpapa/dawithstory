@@ -6,7 +6,7 @@ import { pgcrypto } from "@electric-sql/pglite/contrib/pgcrypto";
 import { createJobProcessor } from "../supabase/functions/story-api/worker";
 import { ProviderError } from "../supabase/functions/story-api/provider";
 import { pgApi } from "./helpers/pg-api";
-import { testMessageContext, testPeerOpinionDelta, testTeacherOpinionBatch } from "./helpers/opinion-context";
+import { testClassroomRead, testMessageContext, testPeerOpinionDelta, testTeacherOpinionBatch } from "./helpers/opinion-context";
 
 test("PostgreSQL migrations and access/queue regressions", async (t) => {
   const db = await PGlite.create({ extensions: { pgcrypto } });
@@ -15,8 +15,9 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
     await db.exec(`
       create role anon; create role authenticated; create role service_role bypassrls;
       create schema auth; create schema extensions;
-      create table auth.users(id uuid primary key, email text, is_anonymous boolean, created_at timestamptz default now());
-      create table auth.sessions(id uuid primary key, user_id uuid references auth.users(id) on delete cascade);
+      create table auth.users(id uuid primary key, email text, is_anonymous boolean, created_at timestamptz default now(),
+        banned_until timestamptz, deleted_at timestamptz);
+      create table auth.sessions(id uuid primary key, user_id uuid references auth.users(id) on delete cascade, not_after timestamptz);
       create table auth.refresh_tokens(user_id text);
       create function auth.jwt() returns jsonb language sql stable as $$ select coalesce(nullif(current_setting('request.jwt.claims',true),''),'{}')::jsonb $$;
       create function auth.uid() returns uuid language sql stable as $$ select (auth.jwt()->>'sub')::uuid $$;
@@ -80,6 +81,7 @@ test("PostgreSQL migrations and access/queue regressions", async (t) => {
     await t.test("teacher opinion batches preserve ownership, session and current visible scope", () => testTeacherOpinionBatch(db));
     await t.test("peer opinion deltas authorize each viewer and return only current public opinions", () => testPeerOpinionDelta(db));
     await t.test("message context is service-only, fresh and matches room access", () => testMessageContext(db));
+    await t.test("classroom reads recheck account, session, membership and moderation", () => testClassroomRead(db));
 
     await t.test("opinion hints allow only the owning teacher and never client sends", async () => {
       await db.exec("begin");

@@ -202,7 +202,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       // Keep normal polling light and recover sooner while Realtime reconnects.
       const delay = realtimeRole && !adminView && !subscribed
         ? 4500 + Math.random() * 1500
-        : 14000 + Math.random() * 2000;
+        : subscribed && roomColumn === "control_room_id"
+          ? 12000 + Math.random() * 7000
+          : 14000 + Math.random() * 2000;
       const tick = () => {
         if (disposed) return;
         // A recent push-triggered snapshot already checked for missed changes.
@@ -252,7 +254,12 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
         // The sender already sees the saved opinion. Reconcile it later if
         // there is no earlier update queued, and let room activity pull it forward.
         if (timeout !== undefined) return;
-        ownDeadline = now + (participant && subscribed ? reconcileQuietWindow : 800 + Math.random() * 400);
+        // The send has committed and its response is already on screen.
+        // Spread optional confirmations across the class instead of running
+        // 30 snapshots while the last few sends are still trying to commit.
+        const live = subscribed && roomColumn === "control_room_id" && peerBroadcasts.current?.ready;
+        ownDeadline = now + (live ? 3500 + Math.random() * 5500
+          : participant && subscribed ? reconcileQuietWindow : 800 + Math.random() * 400);
         timeout = setTimeout(flush, ownDeadline - now);
         return;
       }

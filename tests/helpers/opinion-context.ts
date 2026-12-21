@@ -196,6 +196,66 @@ export async function testPeerOpinionDelta(db: PGlite) {
   }
 }
 
+export async function testClassroomRead(db: PGlite) {
+  await db.exec("begin");
+  try {
+    const f = await fixture(db);
+    const read = async (hint: unknown = {}) => (await db.query<{ value: any }>(
+      "select public.story_classroom_read($1,$2,$3,$4) as value",
+      [f.student, f.studentSession, f.room, hint],
+    )).rows[0].value;
+    for (const role of ["anon", "authenticated"]) {
+      await claims(db, f.student, f.studentSession, role);
+      await db.exec(`set local role ${role}`);
+      await rejects(db, read, /permission denied/);
+      await db.exec("reset role");
+    }
+    await claims(db, undefined, undefined, "service_role");
+    const peer = crypto.randomUUID();
+    await db.query("insert into auth.users(id) values($1)", [peer]);
+    const other = (await db.query<{id:string}>("insert into public.members(room_id,user_id,nickname,state) values($1,$2,'peer','approved') returning id",[f.room,peer])).rows[0].id;
+    await db.query(`insert into public.messages(room_id,member_id,user_id,nickname,content,visibility,role,round_number,safety_reason) values
+      ($1,$2,$3,'student','my held opinion','held','member',2,'private reason'),
+      ($1,$4,$5,'peer','other held','held','member',2,'private reason'),
+      ($1,$4,$5,'peer','public','visible','member',1,'private reason')`,
+      [f.room,f.member,f.student,other,peer]);
+    await db.exec("set local role service_role");
+    const first = await read();
+    const bundle = first.studentData;
+    assert.equal(first.aiKey,null);
+    assert.equal(bundle.incremental,false);
+    assert.equal(bundle.members.length,2);
+    assert.equal(bundle.own.content,"my held opinion");
+    assert.equal(bundle.messages.length,1);
+    assert.equal(bundle.messages[0].content,"public");
+    assert.ok(!JSON.stringify(bundle).includes(peer));
+    assert.doesNotMatch(JSON.stringify(bundle),/private reason|other held|user_id/);
+    const sync = { after:bundle.messages[0].id, host:false, epoch:first.room.messages_epoch };
+    assert.equal((await read(sync)).studentData.messages.length,0);
+    assert.equal((await read({...sync,epoch:-1})).studentData.messages.length,1);
+    const version = [first.room.revision,first.room.state,sync.epoch,first.room.ai_error,first.aiEnabled,false,false,null];
+    assert.equal((await read({...sync,version})).studentData,undefined);
+    assert.equal((await read(null)).studentData,undefined);
+    await db.exec("reset role");
+    await db.query("update public.messages set visibility='hidden' where member_id=$1",[f.member]);
+    assert.equal((await read()).studentData.own.content,null);
+    await db.query("update public.members set state='kicked' where id=$1",[f.member]);
+    await rejects(db,read,/접근할 수 없어요/);
+    await db.query("update public.members set state='approved' where id=$1",[f.member]);
+    await db.query("update auth.users set banned_until=now()+interval '1 hour' where id=$1",[f.student]);
+    assert.equal(await read(),null);
+    await db.query("update auth.users set banned_until=null,deleted_at=now() where id=$1",[f.student]);
+    assert.equal(await read(),null);
+    await db.query("update auth.users set deleted_at=null where id=$1",[f.student]);
+    await db.query("update auth.sessions set not_after=now()-interval '1 minute' where id=$1",[f.studentSession]);
+    assert.equal(await read(),null);
+    await db.query("delete from auth.sessions where id=$1",[f.studentSession]);
+    assert.equal(await read(),null);
+  } finally {
+    await db.exec("reset role; rollback");
+  }
+}
+
 export async function testMessageContext(db: PGlite) {
   await db.exec("begin");
   try {

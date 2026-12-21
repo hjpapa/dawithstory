@@ -92,6 +92,21 @@ async function readPraise(roomId: string) {
     if (batch.data.length < 1000) return { data: rows, error: null };
   }
 }
+// Only pass a validated cursor and the compact version tuple. The SQL read
+// decides whether the caller still has access and the cursor is usable.
+function snapshotHints(sync: any) {
+  if (!Number.isSafeInteger(sync?.after) || sync.after < 0 ||
+      !Number.isSafeInteger(sync.epoch) || sync.host !== false) return {};
+  let version;
+  if (typeof sync.version === "string" && sync.version.length < 1000) {
+    try {
+      const parsed = JSON.parse(sync.version);
+      if (Array.isArray(parsed) && parsed.length === 8 && JSON.stringify(parsed) === sync.version)
+        version = parsed;
+    } catch { /* Ignore an invalid cache hint. */ }
+  }
+  return { after: sync.after, epoch: sync.epoch, host: false, version };
+}
 async function snapshot(
   roomId: string,
   actor: string | null,
@@ -100,7 +115,7 @@ async function snapshot(
   exporting = false,
   sync?: { after?: number; epoch?: number; host?: boolean; version?: string },
   retry = true,
-  initialAccess?: Awaited<ReturnType<typeof getRoomAccess>>,
+  initialAccess?: Awaited<ReturnType<typeof getRoomAccess>> & { studentData?: Record<string, any> },
 ) {
   const { room, isHost, me } = initialAccess || await getRoomAccess(roomId, actor, admin);
   // Keep the server-only preflight fields (including the provider key) out of snapshots.
@@ -134,6 +149,7 @@ async function snapshot(
     };
   if (!exporting && incremental && sync?.version === version)
     return { unchanged: true, version };
+  const packed = !isHost && initialAccess?.studentData;
   const [
     membersResult,
     messagesResult,
@@ -142,7 +158,9 @@ async function snapshot(
     jobsResult,
     reportsResult,
     ownRoundResult,
-  ] = await Promise.all([
+  ] = packed ? [
+    packed.members, packed.messages, packed.summary, packed.praise, packed.jobs, [], packed.own,
+  ].map((data) => ({ data, error: null })) : await Promise.all([
     db.from("members").select("*").eq("room_id", roomId).order("created_at"),
     readMessages(roomId, isHost, incremental ? sync!.after : 0),
     db
@@ -182,11 +200,14 @@ async function snapshot(
   const praises = check(praiseResult);
   const members = check(membersResult);
   const ownRoundMessage = check(ownRoundResult);
-  // A concurrent edit or hide must never be merged into a cache with the old epoch.
-  const latest = check(await db.from("rooms").select("messages_epoch").eq("id", roomId).single());
-  if (latest.messages_epoch !== room.messages_epoch) {
-    if (retry) return snapshot(roomId, actor, admin, config, exporting, undefined, false);
-    throw new Error("대화가 변경되고 있어요. 잠시 후 다시 확인해 주세요.");
+  // The packed read already uses one database snapshot. Only separate
+  // queries need to recheck the epoch after a concurrent edit or hide.
+  if (!packed) {
+    const latest = check(await db.from("rooms").select("messages_epoch").eq("id", roomId).single());
+    if (latest.messages_epoch !== room.messages_epoch) {
+      if (retry) return snapshot(roomId, actor, admin, config, exporting, undefined, false);
+      throw new Error("대화가 변경되고 있어요. 잠시 후 다시 확인해 주세요.");
+    }
   }
   const points = (id: string) =>
     praises.filter((p: any) => p.member_id === id && p.status === "awarded")
@@ -194,7 +215,7 @@ async function snapshot(
   return {
     ...access,
     version,
-    messagesReset: !incremental,
+    messagesReset: packed ? !packed.incremental : !incremental,
     canHeartbeat: room.state !== "ended" && !admin && room.owner_id === actor,
     canRequestSummary,
     reviewJob,
@@ -271,16 +292,27 @@ Deno.serve(async (req) => {
     const adminToken = req.headers.get("x-story-admin");
     let user: any = null;
     let roomContext: any = null;
-    // The user API verifies the JWT before the service-only preflight combines
-    // current session, room access, configuration, and moderation-key reads.
+    // Only these operations use local signature verification. The matching
+    // service-only RPC checks the live session, account and room every time.
     if (!adminToken && ["message", "edit_message", "ask_ai", "snapshot"].includes(action)) {
-      const viewer = await authenticate();
-      if (viewer instanceof Response) return viewer;
-      user = viewer.user;
+      const bearer = req.headers.get("authorization")?.replace(/^Bearer /i, "");
+      if (!bearer) return json({ error: "로그인이 필요해요." }, 401);
+      const verified = await measure("auth", () => db.auth.getClaims(bearer))
+        .catch((error: unknown) => ({ data: null, error }));
+      if (verified.error) {
+        const failure = authFailure(verified.error);
+        return json({ error: failure.message }, failure.status);
+      }
+      const claims = verified.data?.claims;
+      if (!claims || claims.iss !== url + "/auth/v1" || claims.role !== "authenticated" ||
+          claims.aud !== "authenticated" || !uuid.test(claims.sub) ||
+          typeof claims.session_id !== "string" || !uuid.test(claims.session_id))
+        return json({ error: "로그인이 만료됐어요. 다시 로그인해 주세요." }, 401);
+      user = { id: claims.sub };
       if (!uuid.test(p.room_id || "")) throw new Error("대화방 주소를 확인해 주세요.");
-      roomContext = check(await measure("context", () => db.rpc("story_message_context", {
-        p_actor: user.id, p_session: viewer.sessionId, p_room: p.room_id,
-        ...(action === "snapshot" ? { p_include_ai_key: false } : {}),
+      roomContext = check(await measure("context", () => db.rpc("story_classroom_read", {
+        p_actor: user.id, p_session: claims.session_id, p_room: p.room_id,
+        p_sync: action === "snapshot" ? snapshotHints(p.export ? undefined : p.sync) : null,
       })));
       if (!roomContext)
         return json({ error: "로그인이 만료됐어요. 다시 로그인해 주세요." }, 401);
@@ -575,7 +607,7 @@ Deno.serve(async (req) => {
       )
         throw new Error("수정할 의견을 다시 확인해 주세요.");
       const access = roomContext || await measure("access", () => getRoomAccess(p.room_id, user?.id || null, admin));
-      // hostPresent comes from story_message_context. Without it, story_mutate
+      // hostPresent comes from the classroom read. Without it, story_mutate
       // still rejects a room whose host stopped sending heartbeats.
       if (access.room.state !== "active" || access.hostPresent === false)
         throw new Error("현재 대화를 보낼 수 없는 상태예요.");

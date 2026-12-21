@@ -28,6 +28,8 @@ async function handler(options: {
   context?: ReturnType<typeof context> | null;
   contextError?: string;
   invalidJwt?: boolean;
+  claims?: Record<string, unknown>;
+  packed?: Record<string, unknown>;
   authError?: { status?: number; name?: string; code?: string };
   authThrows?: boolean;
   flagged?: boolean;
@@ -39,7 +41,15 @@ async function handler(options: {
   const calls: { name: string; payload?: any }[] = [];
   let serve: (request: Request) => Promise<Response>;
   const db = {
-    auth: { getUser: async () => {
+    auth: { getClaims: async () => {
+      calls.push({ name: "claims" });
+      if (options.authThrows) throw new TypeError("failed");
+      if (options.authError) return { data: null, error: options.authError };
+      return { data: { claims: options.invalidJwt ? null : {
+        sub: actor, session_id: sessionId, iss: "fixture/auth/v1", aud: "authenticated", role: "authenticated",
+        ...options.claims,
+      } }, error: null };
+    }, getUser: async () => {
       calls.push({ name: "auth" });
       if (options.authThrows) throw new TypeError("인증 서버 내부 오류");
       if (options.authError)
@@ -72,7 +82,8 @@ async function handler(options: {
     },
     rpc: async (name: string, payload: unknown) => {
       calls.push({ name, payload });
-      if (name === "story_message_context")
+      if (name === "story_classroom_read" && options.packed) return { data: { ...context(), studentData: options.packed }, error: null };
+      if (name === "story_classroom_read")
         return options.contextError
           ? { data: null, error: { message: options.contextError, code: options.dbCode } }
           : { data: Object.hasOwn(options, "context") ? options.context : context(), error: null };
@@ -113,8 +124,8 @@ test("message preflight reduces DB calls and never mutates before safety complet
   const { calls, invoke } = await handler({ moderationGate });
   const pending = invoke({ p_actor: "forged", p_admin: true, visibility: "visible" });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls.map((call) => call.name), ["auth", "story_message_context", "moderation"]);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].payload)), { p_actor: actor, p_session: sessionId, p_room: roomId });
+  assert.deepEqual(calls.map((call) => call.name), ["claims", "story_classroom_read", "moderation"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].payload)), { p_actor: actor, p_session: sessionId, p_room: roomId, p_sync: null });
   release();
   const response = await pending;
   assert.equal(response.status, 200);
@@ -145,10 +156,41 @@ test("invalid JWT and revoked session stop before moderation and mutation", asyn
   assert.equal(missing.calls.length, 0);
   const invalid = await handler({ invalidJwt: true });
   assert.equal((await invalid.invoke()).status, 401);
-  assert.deepEqual(invalid.calls.map((call) => call.name), ["auth"]);
+  assert.deepEqual(invalid.calls.map((call) => call.name), ["claims"]);
   const revoked = await handler({ context: null });
   assert.equal((await revoked.invoke()).status, 401);
-  assert.deepEqual(revoked.calls.map((call) => call.name), ["auth", "story_message_context"]);
+  assert.deepEqual(revoked.calls.map((call) => call.name), ["claims", "story_classroom_read"]);
+});
+
+test("verified classroom tokens must belong to this issuer, audience, role and session", async () => {
+  for (const claims of [{ iss: "another/auth/v1" }, { aud: "anon" }, { role: "service_role" },
+    { session_id: undefined }, { sub: "wrong" }]) {
+    const { invoke, calls } = await handler({ claims });
+    assert.equal((await invoke()).status, 401);
+    assert.deepEqual(calls.map((c) => c.name), ["claims"]);
+  }
+});
+
+test("a student refresh uses a single read and preserves current-round and privacy rules", async () => {
+  const packed = {
+    incremental: true,
+    members: [{ id: "member", state: "approved" }],
+    messages: [{ id: 4, content: "visible" }],
+    summary: null, praise: [{ member_id: "member", status: "awarded" }], jobs: [],
+    own: { id: 5, visibility: "hidden", content: "redacted" },
+  };
+  const { invoke, calls } = await handler({ packed });
+  const res = await invoke({ action: "snapshot", sync: { host: false, epoch: 0, after: 3, version: "invalid" } });
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(calls.map((c) => c.name), ["claims", "story_classroom_read"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1].payload.p_sync)), { after: 3, epoch: 0, host: false });
+  assert.equal(out.myRoundSubmitted, true);
+  assert.equal(out.myRoundMessage, null);
+  assert.equal(out.myPoints, 1);
+  assert.equal(out.messagesReset, false);
+  assert.equal(out.messages[0].content, "visible");
+  assert.doesNotMatch(JSON.stringify(out), /fixture-provider-key|redacted|studentData/);
 });
 
 test("temporary Auth failures stop reads and writes without reporting an expired login", async () => {
@@ -167,7 +209,7 @@ test("temporary Auth failures stop reads and writes without reporting an expired
       const { error } = await response.json();
       assert.match(error, /다시 시도/);
       assert.doesNotMatch(error, /만료|내부 오류/);
-      assert.deepEqual(calls.map(c => c.name), action === "heartbeat" ? ["story_config", "auth"] : ["auth"]);
+      assert.deepEqual(calls.map(c => c.name), action === "heartbeat" ? ["story_config", "auth"] : ["claims"]);
     }
   }
 });
@@ -180,7 +222,7 @@ test("rejected credentials and removed sessions still close the room", async () 
     for (const action of ["snapshot", "heartbeat"]) {
       const { calls, invoke } = await handler({ authError });
       assert.equal((await invoke({ action })).status, 401);
-      assert.equal(calls.at(-1)?.name, "auth");
+      assert.equal(calls.at(-1)?.name, action === "heartbeat" ? "auth" : "claims");
     }
   }
 });
@@ -199,7 +241,7 @@ test("preflight preserves room, member, AI permission, and edit-round gates", as
     scenario.change(c);
     const { calls, invoke } = await handler({ context: c });
     assert.equal((await invoke(scenario.payload)).status, 400);
-    assert.deepEqual(calls.map((call) => call.name), ["auth", "story_message_context"]);
+    assert.deepEqual(calls.map((call) => call.name), ["claims", "story_classroom_read"]);
   }
 });
 
@@ -236,7 +278,7 @@ test("local and provider-flagged speech remain held, and final DB checks can rej
   assert.equal(external.calls.at(-1)?.payload.p.visibility, "held");
   const raced = await handler({ mutateError: "현재 장이 변경됐어요." });
   assert.equal((await raced.invoke()).status, 400);
-  assert.deepEqual(raced.calls.map((call) => call.name), ["auth", "story_message_context", "moderation", "story_mutate"]);
+  assert.deepEqual(raced.calls.map((call) => call.name), ["claims", "story_classroom_read", "moderation", "story_mutate"]);
 });
 
 test("non-message actions retain the existing config and session validation", async () => {
@@ -288,8 +330,8 @@ test("pending and unchanged snapshots use current access without loading content
     me: pendingContext.me,
     waiting: true,
   });
-  assert.deepEqual(pending.calls.map((call) => call.name), ["auth", "story_message_context"]);
-  assert.equal(pending.calls[1].payload.p_include_ai_key, false);
+  assert.deepEqual(pending.calls.map((call) => call.name), ["claims", "story_classroom_read"]);
+  assert.equal(pending.calls[1].payload.p_sync != null, true);
 
   const c = context();
   const version = JSON.stringify([c.room.revision, c.room.state, c.room.messages_epoch, null, true, false, false, null]);
@@ -297,11 +339,11 @@ test("pending and unchanged snapshots use current access without loading content
   const unchangedResponse = await unchanged.invoke({ action: "snapshot", sync: { after: 0, epoch: 0, host: false, version } });
   assert.equal(unchangedResponse.status, 200);
   assert.deepEqual(await unchangedResponse.json(), { unchanged: true, version });
-  assert.deepEqual(unchanged.calls.map((call) => call.name), ["auth", "story_message_context"]);
+  assert.deepEqual(unchanged.calls.map((call) => call.name), ["claims", "story_classroom_read"]);
 
   const revoked = await handler({ context: null });
   assert.equal((await revoked.invoke({ action: "snapshot" })).status, 401);
-  assert.deepEqual(revoked.calls.map((call) => call.name), ["auth", "story_message_context"]);
+  assert.deepEqual(revoked.calls.map((call) => call.name), ["claims", "story_classroom_read"]);
 });
 
 test("member snapshots retain roster, held-message, and provider-key privacy", async () => {
@@ -333,7 +375,7 @@ test("member snapshots retain roster, held-message, and provider-key privacy", a
   assert.equal(result.praise.length, 1);
   assert.equal(result.praise[0].points, undefined);
   assert.doesNotMatch(JSON.stringify(result), /fixture-provider-key|private-other-user|Private waiting name|Private held opinion|Private pending praise/);
-  assert.equal(active.calls[1].payload.p_include_ai_key, false);
+  assert.equal(active.calls[1].payload.p_sync != null, true);
   assert.equal(active.calls.filter((call) => call.name === "table:rooms").length, 1);
   assert.ok(!active.calls.some((call) => ["story_config", "story_ai_key", "story_session_valid", "table:profiles", "table:reports"].includes(call.name)));
 
@@ -348,5 +390,5 @@ test("member snapshots retain roster, held-message, and provider-key privacy", a
   assert.deepEqual(review.jobs, []);
   assert.deepEqual(review.praise, []);
   assert.doesNotMatch(JSON.stringify(review), /fixture-provider-key|private-other-user|private-moderation-note|Private waiting name|Private held opinion/);
-  assert.equal(ended.calls[1].payload.p_include_ai_key, false);
+  assert.equal(ended.calls[1].payload.p_sync != null, true);
 });

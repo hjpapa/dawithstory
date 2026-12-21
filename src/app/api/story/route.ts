@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdmin } from "@/lib/admin";
+import { enterRoomRequest } from "@/lib/room-requests";
 export const maxDuration = 60;
 export async function POST(req: NextRequest) {
   const started = performance.now();
@@ -13,6 +14,7 @@ export async function POST(req: NextRequest) {
       { error: "허용되지 않은 요청이에요." },
       { status: 403 },
     );
+  let release: (() => void) | null = null;
   try {
     const raw = await req.text();
     if (raw.length > 16000)
@@ -32,7 +34,15 @@ export async function POST(req: NextRequest) {
         { error: "운영자 로그인이 필요해요." },
         { status: 401 },
       );
+    const queued = performance.now();
+    release = await enterRoomRequest(body.room_id, body.action, req.signal);
     const upstreamStarted = performance.now();
+    const queueTiming = `room_wait;dur=${(upstreamStarted - queued).toFixed(1)}`;
+    if (!release)
+      return NextResponse.json(
+        { error: "요청이 몰리고 있어요. 잠시 후 다시 시도해 주세요." },
+        { status: 503, headers: { "Server-Timing": queueTiming, "Cache-Control": "no-store" } },
+      );
     const upstream = await fetch(
       `${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/story-api`,
       {
@@ -54,6 +64,7 @@ export async function POST(req: NextRequest) {
     const responseBody = await upstream.text();
     const timing = [
       upstream.headers.get("server-timing"),
+      queueTiming,
       `proxy_upstream;dur=${(performance.now() - upstreamStarted).toFixed(1)}`,
       `proxy_total;dur=${(performance.now() - started).toFixed(1)}`,
     ].filter(Boolean).join(", ");
@@ -73,5 +84,7 @@ export async function POST(req: NextRequest) {
       { error: "연결이 잠시 어려워요. 다시 시도해 주세요." },
       { status: 503 },
     );
+  } finally {
+    release?.();
   }
 }
