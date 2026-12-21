@@ -14,11 +14,12 @@ import {
 // Postgres Changes, the teacher and student broadcast channels, the teacher's
 // version probe and the teacher's heartbeat. The room view owns the error and
 // the selection it shows, and this hook updates them.
-export function useRoomSync({ roomId, initial, demo, adminView, setError, setSelected }: {
+export function useRoomSync({ roomId, initial, demo, adminView, setError, setSelected, saving }: {
   roomId: string;
   initial?: Snapshot;
   demo: boolean;
   adminView: boolean;
+  saving: boolean;
   setError: Dispatch<SetStateAction<string>>;
   setSelected: Dispatch<SetStateAction<Selection>>;
 }) {
@@ -71,6 +72,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const cancelScheduledRefresh = useRef<(() => void) | null>(null);
   const scheduleOwnRefresh = useRef<(() => void) | null>(null);
   const refreshFailures = useRef(0);
+  // Pending sends must not restart subscriptions or reset the polling clock.
+  const savingOpinion = useRef(false);
+  useEffect(() => { savingOpinion.current = saving; }, [saving]);
   const lastSnapshotAt = useRef(0);
   const retryRefresh = useRef<((failures: number) => void) | null>(null);
   // Revisions whose opinions arrived on the peer channel while it was open.
@@ -184,14 +188,24 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       if (subscribed && roomColumn === "control_room_id" && peers?.ready &&
           canPreviewPeerOpinions(base) && base.room.id === roomId &&
           !refreshFailures.current && Date.now() - lastSnapshotAt.current < 60000) {
+        // A class waiting on one slow write can otherwise send 30 version
+        // probes, then 30 full reads when the probes time out. Defer only
+        // this optional poll. Controls, reconnects and stale reads still run.
+        if (savingOpinion.current) return;
+        const deadline = AbortSignal.timeout(4000);
+        const deferTimeout = () => deadline.aborted && savingOpinion.current &&
+          subscribed && peers === peerBroadcasts.current && peers.ready &&
+          !refreshFailures.current && Date.now() - lastSnapshotAt.current < 60000;
         try {
           const { data: version, error } = await client.from("rooms")
             .select("revision,state,messages_epoch,peer_epoch,ai_error").eq("id", roomId)
-            .abortSignal(AbortSignal.timeout(4000)).maybeSingle();
+            .abortSignal(deadline).maybeSingle();
           if (disposed || snapshotRef.current !== base) return;
+          if (error && !error.code && deferTimeout()) return;
           if (!error && peers === peerBroadcasts.current && peers.ready &&
               peerVersionCovered(base.room, version, peers.revisions)) return;
         } catch {
+          if (deferTimeout()) return;
           // A failed version lookup needs the normal authenticated recovery path.
         }
       }

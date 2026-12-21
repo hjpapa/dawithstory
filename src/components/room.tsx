@@ -63,8 +63,6 @@ export function RoomView({
   const api = adminView ? adminApi : userApi;
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Selection>(null);
-  const { data, setData, waiting, refresh, applySavedRoom, ownSendScope, acknowledgeOwnSave } =
-    useRoomSync({ roomId, initial, demo, adminView, setError, setSelected });
   const [sendError, setSendError] = useState("");
   const [info, setInfo] = useState("");
   const [inviteOrigin, setInviteOrigin] = useState<string | null>(null);
@@ -81,6 +79,8 @@ export function RoomView({
     content: string;
     edit: boolean;
   } | null>(null);
+  const { data, setData, waiting, refresh, applySavedRoom, ownSendScope, acknowledgeOwnSave } =
+    useRoomSync({ roomId, initial, demo, adminView, setError, setSelected, saving: !!pendingOpinion });
   const [tab, setTab] = useState("chat");
   const [side, setSide] = useState("summary");
   const [reviewRecords, setReviewRecords] = useState(false);
