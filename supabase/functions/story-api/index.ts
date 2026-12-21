@@ -24,7 +24,10 @@ async function hash(value: string) {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
+class TemporaryDatabaseError extends Error {}
+const temporaryDatabaseCodes = new Set(["57014", "55P03", "40001", "40P01", "PGRST003"]);
 function check(result: { data: any; error: any }) {
+  if (temporaryDatabaseCodes.has(result.error?.code)) throw new TemporaryDatabaseError();
   if (result.error) throw new Error(result.error.message);
   return result.data;
 }
@@ -637,6 +640,8 @@ Deno.serve(async (req) => {
       EdgeRuntime.waitUntil(processJobs());
     return json(result);
   } catch (error) {
+    if (error instanceof TemporaryDatabaseError)
+      return json({ error: "저장이 지연되고 있어요. 잠시 후 다시 시도해 주세요." }, 503);
     const message = (error as Error).message || "";
     const exposed = /[가-힣]/.test(message)
       ? message

@@ -19,6 +19,13 @@ begin
   end if;
   perform public.story_mutate(a,false,'message',req);
   if (select revision from public.rooms where id=rid) <> rev then raise exception 'retry advanced revision'; end if;
+  begin
+    perform public.story_mutate(b,false,'message',req);
+    raise exception 'another member reused the client id';
+  exception when raise_exception then
+    if sqlerrm <> '이미 사용된 요청이에요.' then raise; end if;
+  end;
+  if (select count(*) from public.messages where room_id=rid) <> 1 then raise exception 'retry inserted twice'; end if;
   perform public.story_mutate(teacher,false,'message',req || jsonb_build_object('client_id',gen_random_uuid()));
   if (select control_room_id from public.rooms where id=rid) is distinct from rid then raise exception 'host speech lost'; end if;
   perform public.story_mutate(b,false,'message',req || jsonb_build_object('client_id',gen_random_uuid(),'visibility','held'));

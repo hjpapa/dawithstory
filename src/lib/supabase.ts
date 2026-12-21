@@ -54,19 +54,34 @@ export async function api<T = Record<string, unknown>>(
 export async function apiWithToken<T>(
   action: string, payload: Record<string, unknown>, token?: string, scope: "user" | "admin" = "user",
 ): Promise<T> {
-  const res = await fetch("/api/story", {
+  // Replay the exact bytes and identity once, even if the first response was
+  // lost after commit. The room RPC deduplicates by client_id and checks the
+  // original round. Never replay AI, admin or classroom control operations.
+  const request = {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Story-Scope": scope,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ action, ...payload }),
-  }).catch(() => {
+    body: JSON.stringify({ ...payload, action }),
+  };
+  try {
+    return await sendRequest<T>(request);
+  } catch (error) {
+    if (scope !== "user" || !token || (action !== "message" && action !== "edit_message") ||
+        !Number.isSafeInteger(payload.expected_round) || !payload.client_id ||
+        !(error instanceof ApiError) || ![0, 408, 502, 503, 504].includes(error.status)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 700 + Math.random() * 1100));
+    return sendRequest<T>(request);
+  }
+}
+async function sendRequest<T>(request: RequestInit): Promise<T> {
+  const res = await fetch("/api/story", request).catch(() => {
     throw new ApiError("연결이 잠시 어려워요. 다시 시도해 주세요.", 0);
   });
   const data = await res.json().catch(() => {
-    throw new ApiError("연결이 잠시 어려워요. 다시 시도해 주세요.", res.status);
+    throw new ApiError("연결이 잠시 어려워요. 다시 시도해 주세요.", res.ok ? 0 : res.status);
   });
   if (!res.ok) throw new ApiError(data.error || "잠시 후 다시 시도해 주세요.", res.status);
   return data as T;

@@ -69,3 +69,15 @@ export function broadcastsCover(revisions: ReadonlySet<number>, base: number, ta
     if (!revisions.has(revision)) return false;
   return true;
 }
+
+type Probe = Pick<Room, "revision" | "messages_epoch" | "state" | "ai_error" | "peer_epoch">;
+
+// A peer event explains only a visible insert, never a moderation, access
+// or classroom control change. A gap (including a missed final event) must
+// still fetch the authoritative snapshot. Do not advance the message cursor.
+export function peerVersionCovered(base: Probe, probe: Probe | null, revisions: ReadonlySet<number>) {
+  return !!probe && probe.state === "active" && base.state === probe.state &&
+    probe.messages_epoch === base.messages_epoch && probe.peer_epoch === base.peer_epoch &&
+    probe.ai_error === base.ai_error && Number.isSafeInteger(probe.revision) &&
+    probe.revision >= base.revision && broadcastsCover(revisions, base.revision, probe.revision);
+}

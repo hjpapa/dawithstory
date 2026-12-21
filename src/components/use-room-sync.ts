@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import type { AuthChangeEvent, Session, RealtimeChannel, RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { api as userApi, adminApi, lostAccess, supabase } from "@/lib/supabase";
 import type { Message, Room, Snapshot } from "@/lib/domain";
-import { broadcastsCover, peerChannelTopic, readPeerOpinion, roomChangeColumn } from "@/lib/peer-broadcast";
+import { broadcastsCover, peerChannelTopic, peerVersionCovered, readPeerOpinion, roomChangeColumn } from "@/lib/peer-broadcast";
 import { everyInBackground } from "@/lib/background-timer";
 import {
   canPreviewPeerOpinions, keptSelection, liveOpinionsAfterSnapshot, liveView, ownAcknowledgementExpired,
@@ -71,6 +71,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const cancelScheduledRefresh = useRef<(() => void) | null>(null);
   const scheduleOwnRefresh = useRef<(() => void) | null>(null);
   const refreshFailures = useRef(0);
+  const lastSnapshotAt = useRef(0);
   const retryRefresh = useRef<((failures: number) => void) | null>(null);
   // Revisions whose opinions arrived on the peer channel while it was open.
   const peerBroadcasts = useRef<{ ready: boolean; revisions: Set<number> } | null>(null);
@@ -104,12 +105,14 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
           });
           refreshFailures.current = 0;
           if (result.unchanged) {
+            lastSnapshotAt.current = Date.now();
             if (ownAcknowledgementRef.current && requestId > ownAcknowledgementRef.current.refreshId)
               saveOwnAcknowledgement(null);
             setError("");
             continue;
           }
           if (staleSnapshot(result, confirmedRoom.current, realtimeRoom.current)) continue;
+          lastSnapshotAt.current = Date.now();
           result.messages = snapshotMessages(previous, result, roomId);
           snapshotRef.current = result;
           const acknowledged = ownAcknowledgementRef.current;
@@ -171,16 +174,47 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     let ownDeadline: number | undefined;
     let urgentQueued = false;
     const canPoll = () => !document.hidden && navigator.onLine;
+    // Keep the missed-event check even on a healthy channel. A single
+    // RLS-protected row replaces a session check and several snapshot queries.
+    // Periodically revalidate settings that don't change the room revision.
+    const poll = async () => {
+      const base = snapshotRef.current;
+      const peers = peerBroadcasts.current;
+      if (refreshInFlight.current) return;
+      if (subscribed && roomColumn === "control_room_id" && peers?.ready &&
+          canPreviewPeerOpinions(base) && base.room.id === roomId &&
+          !refreshFailures.current && Date.now() - lastSnapshotAt.current < 60000) {
+        try {
+          const { data: version, error } = await client.from("rooms")
+            .select("revision,state,messages_epoch,peer_epoch,ai_error").eq("id", roomId)
+            .abortSignal(AbortSignal.timeout(4000)).maybeSingle();
+          if (disposed || snapshotRef.current !== base) return;
+          if (!error && peers === peerBroadcasts.current && peers.ready &&
+              peerVersionCovered(base.room, version, peers.revisions)) return;
+        } catch {
+          // A failed version lookup needs the normal authenticated recovery path.
+        }
+      }
+      if (!disposed && canPoll() && !refreshInFlight.current) await refresh();
+    };
     const schedulePoll = () => {
       clearTimeout(pollTimer);
       // Keep normal polling light and recover sooner while Realtime reconnects.
       const delay = realtimeRole && !adminView && !subscribed
         ? 4500 + Math.random() * 1500
         : 14000 + Math.random() * 2000;
-      pollTimer = setTimeout(() => {
-        if (canPoll()) void refresh();
+      const tick = () => {
+        if (disposed) return;
+        // A recent push-triggered snapshot already checked for missed changes.
+        const remaining = lastSnapshotAt.current + delay - Date.now();
+        if (subscribed && roomColumn === "control_room_id" && remaining > 0 && remaining <= delay) {
+          pollTimer = setTimeout(tick, remaining);
+          return;
+        }
+        if (canPoll()) void poll();
         schedulePoll();
-      }, delay);
+      };
+      pollTimer = setTimeout(tick, delay);
     };
     const catchUp = () => {
       if (!canPoll()) return;

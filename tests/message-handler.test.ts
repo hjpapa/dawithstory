@@ -33,6 +33,7 @@ async function handler(options: {
   flagged?: boolean;
   moderationGate?: Promise<void>;
   mutateError?: string;
+  dbCode?: string;
   tables?: Record<string, Record<string, any>[]>;
 } = {}) {
   const calls: { name: string; payload?: any }[] = [];
@@ -73,11 +74,11 @@ async function handler(options: {
       calls.push({ name, payload });
       if (name === "story_message_context")
         return options.contextError
-          ? { data: null, error: { message: options.contextError } }
+          ? { data: null, error: { message: options.contextError, code: options.dbCode } }
           : { data: Object.hasOwn(options, "context") ? options.context : context(), error: null };
       if (name === "story_mutate")
         return options.mutateError
-          ? { data: null, error: { message: options.mutateError } }
+          ? { data: null, error: { message: options.mutateError, code: options.dbCode } }
           : { data: { id: 1, visibility: (payload as any).p.visibility }, error: null };
       if (name === "story_config") return { data: {}, error: null };
       if (name === "story_session_valid") return { data: true, error: null };
@@ -123,6 +124,19 @@ test("message preflight reduces DB calls and never mutates before safety complet
   assert.equal(calls.at(-1)?.payload.p_admin, false);
   assert.match(response.headers.get("server-timing")!, /context;dur=/);
   assert.doesNotMatch(JSON.stringify(await (await invoke()).json()), /fixture-provider-key/);
+});
+
+test("temporary DB failures are retryable without exposing internals or changing business errors", async () => {
+  for (const dbCode of ["57014", "55P03", "40P01", "40001", "PGRST003"]) {
+    for (const stage of ["mutateError", "contextError"]) {
+      const { invoke } = await handler({ dbCode, [stage]: "sensitive SQL" });
+      const response = await invoke();
+      assert.equal(response.status, 503);
+      assert.doesNotMatch(await response.text(), /sensitive/);
+    }
+  }
+  const rejected = await handler({ dbCode: "P0001", mutateError: "발언 권한이 없어요." });
+  assert.equal((await rejected.invoke()).status, 400);
 });
 
 test("invalid JWT and revoked session stop before moderation and mutation", async () => {
