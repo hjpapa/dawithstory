@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Message, Room, Snapshot } from "../src/lib/domain";
 import { broadcastsCover, peerChannelTopic, readPeerOpinion, roomChangeColumn } from "../src/lib/peer-broadcast";
+import { confirmedOwnOpinion, roomPollDelay } from "../src/lib/room-poll";
 import {
   keptSelection, liveOpinionsAfterSnapshot, liveView, ownAcknowledgementExpired, revisionOnlyActivity,
   sameRealtimeScope, snapshotMessages, staleSnapshot,
@@ -26,6 +27,43 @@ const student = (change: Partial<Snapshot> = {}): Snapshot => ({
 });
 const teacher = (change: Partial<Snapshot> = {}): Snapshot =>
   student({ me: null, isHost: true, canHeartbeat: true, ...change });
+
+test("quiet polling backs off only after a match and bounds full revalidation", () => {
+  for (const random of [0, 0.25, 0.5, 0.75, 1]) {
+    assert.ok(roomPollDelay("reconnecting", 2000, true, random) <= 6000);
+    assert.ok(roomPollDelay("regular", 2000, true, random) <= 16000);
+    assert.ok(roomPollDelay("host", 2000, true, random) <= 60000);
+    const first = roomPollDelay("peer", 0, false, random);
+    assert.ok(first >= 12000 && first <= 19000);
+    const next = roomPollDelay("peer", first, true, random);
+    assert.ok(next >= 24000 && next <= 30000);
+    let age = first + next;
+    while (age < 60000) age += roomPollDelay("peer", age, true, random);
+    assert.ok(age <= 69000);
+  }
+});
+
+test("only a matching visible echo with a complete revision sequence can skip a sender read", () => {
+  const message = opinion(7, { member_id: me.id });
+  const ack = { message, refreshId: 3, invalidated: false };
+  const echo = { ...room({ revision: 7 }), message };
+  const seen = new Set([6, 7, 8]);
+  assert.ok(confirmedOwnOpinion(student(), ack, echo, seen, 8));
+  assert.ok(!confirmedOwnOpinion(student(), ack, undefined, seen, 8));
+  assert.ok(!confirmedOwnOpinion(student(), ack, echo, new Set([7, 8]), 8));
+  assert.ok(!confirmedOwnOpinion(student(), ack, echo, seen, 9));
+  assert.ok(!confirmedOwnOpinion(student(), { ...ack, invalidated: true }, echo, seen, 8));
+  assert.ok(!confirmedOwnOpinion(student(), ack, { ...echo, round_number: 2 }, seen, 8));
+  assert.ok(!confirmedOwnOpinion(student(), ack, { ...echo, messages_epoch: 1 }, seen, 8));
+  assert.ok(!confirmedOwnOpinion(teacher(), ack, echo, seen, 8));
+  assert.ok(!confirmedOwnOpinion(student({ me: { ...me, state: "kicked" } }), ack, echo, seen, 8));
+  for (const change of [{ visibility: "hidden" }, { visibility: "held" }, { edited_at: now },
+    { member_id: "other" }, { content: "changed" }, { id: 10 }, { stance: "agree" }]) {
+    const other = { ...message, ...change };
+    assert.ok(!confirmedOwnOpinion(student(), { ...ack, message: other }, echo, seen, 8));
+    assert.ok(!confirmedOwnOpinion(student(), ack, { ...echo, message: other }, seen, 8));
+  }
+});
 
 test("only a connected peer in the current channel can skip duplicate room updates", () => {
   const current = room({ control_room_id: null });

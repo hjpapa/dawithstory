@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import type { AuthChangeEvent, Session, RealtimeChannel, RealtimePostgresChangesPayload } from "@supabase/supabase-js";
 import { api as userApi, adminApi, lostAccess, supabase } from "@/lib/supabase";
 import type { Message, Room, Snapshot } from "@/lib/domain";
-import { broadcastsCover, peerChannelTopic, peerVersionCovered, readPeerOpinion, roomChangeColumn } from "@/lib/peer-broadcast";
+import { broadcastsCover, peerChannelTopic, peerVersionCovered, readPeerOpinion, roomChangeColumn, type PeerOpinionEvent } from "@/lib/peer-broadcast";
+import { confirmedOwnOpinion, roomPollDelay } from "@/lib/room-poll";
 import { everyInBackground } from "@/lib/background-timer";
 import {
   canPreviewPeerOpinions, keptSelection, liveOpinionsAfterSnapshot, liveView, ownAcknowledgementExpired,
@@ -78,7 +79,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const lastSnapshotAt = useRef(0);
   const retryRefresh = useRef<((failures: number) => void) | null>(null);
   // Revisions whose opinions arrived on the peer channel while it was open.
-  const peerBroadcasts = useRef<{ ready: boolean; revisions: Set<number> } | null>(null);
+  type PeerStream = { ready: boolean; revisions: Set<number>; own?: PeerOpinionEvent };
+  const peerBroadcasts = useRef<PeerStream | null>(null);
+  const roomSubscribed = useRef(false);
   const [readyPeerTopic, setReadyPeerTopic] = useState<string | null>(null);
   const observePeerRevision = useRef<((revision: number) => void) | null>(null);
   const previewAfterOwnSave = useRef<(() => void) | null>(null);
@@ -159,6 +162,9 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
   const peerTopic = !demo && !adminView && snapshot?.room.id === roomId && canPreviewPeerOpinions(snapshot)
     ? peerChannelTopic(snapshot.room) : null;
   const roomColumn = roomChangeColumn(snapshot?.room, peerTopic, readyPeerTopic);
+  const probeRoomChanges = !demo && data?.canHeartbeat === true && data.room.state === "active" &&
+    data.members.some((member) => member.state === "approved");
+  const hostProbeActive = useRef(false);
   useEffect(() => {
     if (snapshotRef.current?.room.id !== roomId) void refresh();
     if (demo) return;
@@ -171,6 +177,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     const maxReconcileWait = 3500 + Math.random() * 500;
     let disposed = false;
     let subscribed = false;
+    let lastMatch = 0;
     let channel: RealtimeChannel | undefined;
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -203,7 +210,10 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
           if (disposed || snapshotRef.current !== base) return;
           if (error && !error.code && deferTimeout()) return;
           if (!error && peers === peerBroadcasts.current && peers.ready &&
-              peerVersionCovered(base.room, version, peers.revisions)) return;
+              peerVersionCovered(base.room, version, peers.revisions)) {
+            lastMatch = Date.now();
+            return;
+          }
         } catch {
           if (deferTimeout()) return;
           // A failed version lookup needs the normal authenticated recovery path.
@@ -214,11 +224,11 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     const schedulePoll = () => {
       clearTimeout(pollTimer);
       // Keep normal polling light and recover sooner while Realtime reconnects.
-      const delay = realtimeRole && !adminView && !subscribed
-        ? 4500 + Math.random() * 1500
-        : subscribed && roomColumn === "control_room_id"
-          ? 12000 + Math.random() * 7000
-          : 14000 + Math.random() * 2000;
+      const mode = realtimeRole && !adminView && !subscribed ? "reconnecting"
+        : subscribed && roomColumn === "control_room_id" ? "peer"
+        : subscribed && realtimeRole === "host" && hostProbeActive.current ? "host" : "regular";
+      const delay = roomPollDelay(mode, Date.now() - lastSnapshotAt.current,
+        lastMatch > lastSnapshotAt.current && !refreshFailures.current);
       const tick = () => {
         if (disposed) return;
         // A recent push-triggered snapshot already checked for missed changes.
@@ -227,8 +237,8 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
           pollTimer = setTimeout(tick, remaining);
           return;
         }
-        if (canPoll()) void poll();
-        schedulePoll();
+        if (!canPoll()) return schedulePoll();
+        void poll().finally(() => { if (!disposed) schedulePoll(); });
       };
       pollTimer = setTimeout(tick, delay);
     };
@@ -253,7 +263,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       if (!disposed) void refresh();
     };
     const scheduleRefresh = (
-      priority: "background" | "urgent" | "own" | "reconcile" = "urgent",
+      priority: "background" | "urgent" | "own" | "reconcile" | "round" = "urgent",
       reconcileRevision?: number,
     ) => {
       if (disposed || urgentQueued) return;
@@ -262,6 +272,13 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
         cancelScheduled();
         urgentQueued = true;
         timeout = setTimeout(flush, 100);
+        return;
+      }
+      if (priority === "round") {
+        // A teacher opening the next round wakes every tablet at once.
+        // Stagger that read only. Access and visibility changes can preempt it.
+        cancelScheduled();
+        timeout = setTimeout(flush, 100 + Math.random() * 650);
         return;
       }
       if (priority === "own") {
@@ -274,7 +291,17 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
         const live = subscribed && roomColumn === "control_room_id" && peerBroadcasts.current?.ready;
         ownDeadline = now + (live ? 3500 + Math.random() * 5500
           : participant && subscribed ? reconcileQuietWindow : 800 + Math.random() * 400);
-        timeout = setTimeout(flush, ownDeadline - now);
+        timeout = setTimeout(() => {
+          const peers = peerBroadcasts.current;
+          if (live && subscribed && peers?.ready && !refreshFailures.current &&
+              Date.now() - lastSnapshotAt.current < 60000 &&
+              confirmedOwnOpinion(snapshotRef.current, ownAcknowledgementRef.current,
+                peers.own, peers.revisions, Math.max(wantedRevision, realtimeRoom.current?.revision ?? -1))) {
+            cancelScheduled();
+            return;
+          }
+          flush();
+        }, ownDeadline - now);
         return;
       }
       const reconcile = priority === "reconcile";
@@ -489,7 +516,11 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
               scheduleParticipantPreview();
             } else {
               if (!background) clearParticipantPreview();
-              scheduleRefresh(background ? "background" : "urgent");
+              const nextRound = participant && roomColumn === "control_room_id" &&
+                eventType === "UPDATE" && current?.state === "active" &&
+                changedRoom.state === "active" && changedRoom.round_number === current.round_number + 1 &&
+                changedRoom.messages_epoch === current.messages_epoch && changedRoom.peer_epoch === current.peer_epoch;
+              scheduleRefresh(background ? "background" : nextRound ? "round" : "urgent");
             }
           },
         )
@@ -559,6 +590,8 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
         const ready = status === "SUBSCRIBED";
         if (ready !== subscribed) {
           subscribed = ready;
+          roomSubscribed.current = ready;
+          lastMatch = 0;
           schedulePoll();
         }
         if (ready) scheduleRefresh();
@@ -567,6 +600,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     void subscribe().catch(() => {});
     return () => {
       disposed = true;
+      roomSubscribed.current = false;
       clearTimeout(previewTimer);
       previewRead?.abort();
       clearTimeout(pollTimer);
@@ -588,7 +622,7 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
     const client = supabase();
     let disposed = false;
     let channel: RealtimeChannel | undefined;
-    const broadcasts = { ready: false, revisions: new Set<number>() };
+    const broadcasts: PeerStream = { ready: false, revisions: new Set<number>() };
     peerBroadcasts.current = broadcasts;
     const subscribe = async () => {
       const { data: { session } } = await client.auth.getSession();
@@ -610,8 +644,11 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
             observePeerRevision.current?.(event.revision);
           }
           const { message } = event;
-          if (message.member_id === current.me.id ||
-              current.messages.some((known) => known.id === message.id)) return;
+          if (message.member_id === current.me.id) {
+            broadcasts.own = event;
+            return;
+          }
+          if (current.messages.some((known) => known.id === message.id)) return;
           setLiveOpinions((opinions) => opinions.some((known) => known.id === message.id)
             ? opinions : [...opinions, message]);
         })
@@ -621,7 +658,10 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
           setReadyPeerTopic(broadcasts.ready ? peerTopic : null);
           // Opinions sent while the channel was down never arrive, so their
           // revisions still need a read.
-          if (!broadcasts.ready) broadcasts.revisions.clear();
+          if (!broadcasts.ready) {
+            broadcasts.revisions.clear();
+            broadcasts.own = undefined;
+          }
         });
     };
     void subscribe().catch(() => {});
@@ -749,15 +789,15 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
       if (channel) void client.removeChannel(channel);
     };
   }, [streamOpinions, refresh, roomId]);
-  const probeRoomChanges = !demo && data?.canHeartbeat === true && data.room.state === "active" &&
-    data.members.some((member) => member.state === "approved");
   useEffect(() => {
     if (!probeRoomChanges) return;
+    hostProbeActive.current = true;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     // If Realtime is slow, one lightweight RLS-protected lookup per teacher
     // detects new activity without requesting a full snapshot on every tick.
     const probe = async () => {
+      let matched = false;
       try {
         // While refreshes fail, the retry schedule decides when to try again.
         if (document.hidden || refreshInFlight.current || refreshFailures.current) return;
@@ -765,18 +805,20 @@ export function useRoomSync({ roomId, initial, demo, adminView, setError, setSel
           .from("rooms")
           .select("revision,state,messages_epoch,ai_error")
           .eq("id", roomId)
+          .abortSignal(AbortSignal.timeout(4000))
           .maybeSingle();
         const current = snapshotRef.current?.room;
-        if (!disposed && !error && current?.id === roomId &&
-          (!version || !sameRoomVersion(version, current))) void refresh();
+        matched = !!version && !error && !!current && sameRoomVersion(version, current);
+        if (!disposed && !error && current?.id === roomId && !matched) void refresh();
       } catch {
         // The regular snapshot remains available when the version lookup fails.
       } finally {
-        if (!disposed) timer = setTimeout(probe, 2000);
+        if (!disposed) timer = setTimeout(probe, matched && roomSubscribed.current ? 8000 : 2000);
       }
     };
     timer = setTimeout(probe, 2000);
     return () => {
+      hostProbeActive.current = false;
       disposed = true;
       clearTimeout(timer);
     };
